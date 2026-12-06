@@ -23,9 +23,8 @@ class Sighting:
 
 def sightings(dial: Dial, zone: ZoneInfo, day: date) -> list[Sighting]:
     """Every moment of a day when the shadow lies on an hour or half-hour mark."""
-    day_of_year = day.timetuple().tm_yday
-    fast = equation_of_time(day_of_year)  # minutes the dial runs ahead of the clock
-    declination = solar_declination(day_of_year)
+    fast = equation_of_time(day, dial.longitude)  # minutes the dial runs ahead of the clock
+    declination = solar_declination(day.timetuple().tm_yday)
     standard_time = timezone(timedelta(hours=dial.utc_offset))
     midnight = datetime(day.year, day.month, day.day, tzinfo=standard_time)
     found = []

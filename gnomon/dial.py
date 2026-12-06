@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, timezone
 
 OBLIQUITY = 23.44  # tilt of the Earth's axis, degrees
 MIN_LATITUDE = 15.0  # closer to the equator the midday lines crowd together
 MAX_LATITUDE = 85.0
+J2000 = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -98,19 +100,36 @@ def make_dial(
     return replace(dial, marks=tuple(marks))
 
 
-def equation_of_time(day_of_year: int) -> float:
-    """Minutes by which a sundial runs ahead of mean time on a day of the year.
+def sun_coordinates(when: datetime) -> tuple[float, float]:
+    """Where the sun stands at a moment, in degrees: how far west of the Greenwich
+    meridian (its Greenwich hour angle) and how far north of the celestial equator.
 
-    Spencer's series, good to about half a minute.
+    The Astronomical Almanac's low-precision formulas, good to about 0.01
+    degrees (a few seconds of time) between 1950 and 2050.
     """
-    g = 2 * math.pi * (day_of_year - 1) / 365
-    return 229.18 * (
-        0.000075
-        + 0.001868 * math.cos(g)
-        - 0.032077 * math.sin(g)
-        - 0.014615 * math.cos(2 * g)
-        - 0.040849 * math.sin(2 * g)
+    days = (when - J2000).total_seconds() / 86400
+    anomaly = math.radians(357.528 + 0.9856003 * days)
+    ecliptic_longitude = math.radians(
+        280.460 + 0.9856474 * days + 1.915 * math.sin(anomaly) + 0.020 * math.sin(2 * anomaly)
     )
+    tilt = math.radians(23.439 - 0.0000004 * days)
+    right_ascension = math.atan2(
+        math.cos(tilt) * math.sin(ecliptic_longitude), math.cos(ecliptic_longitude)
+    )
+    declination = math.asin(math.sin(tilt) * math.sin(ecliptic_longitude))
+    greenwich_sidereal = 280.46061837 + 360.98564736629 * days
+    return (greenwich_sidereal - math.degrees(right_ascension)) % 360, math.degrees(declination)
+
+
+def equation_of_time(day: date, longitude: float = 0.0) -> float:
+    """Minutes by which a sundial runs ahead of mean time at midday on a date.
+
+    It changes by up to half a minute a day, so the midday is that of the
+    place: give its longitude.
+    """
+    midday = datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc)
+    hour_angle, _ = sun_coordinates(midday - timedelta(hours=longitude / 15))
+    return ((hour_angle + longitude + 180) % 360 - 180) * 4
 
 
 def solar_declination(day_of_year: int) -> float:

@@ -2,7 +2,9 @@
 
 Lays out a flat (horizontal) sundial for a place on Earth. It shows the dial
 in the terminal and writes an A4 SVG sheet with the dial face, a gnomon to cut
-out, and the adjustments needed to turn a reading into clock time.
+out, and the adjustments needed to turn a reading into clock time. It can also
+show where the shadow will fall at a moment you name, to check the dial before
+you make it.
 
 It needs only Python 3.9 or newer; nothing to install.
 
@@ -25,7 +27,38 @@ still on screen when the command finishes.
 - With neither, the dial reads local solar time: 12 is when the sun is due
   south (or north).
 - Either way the sun runs up to 16 minutes fast or slow over the year. The
-  sheet has a table of minutes to add for each half month.
+  sheet has a table of the minutes to add: find the month's row, run along it
+  to today's date on the scale, and read the number in that cell. A cell
+  covers the days that share a number, so the table is right for every day, to
+  within a minute (it is in whole minutes) and for decades.
+
+## Checking it first
+
+To see the dial as it will look at some moment, add `--at` with a date and a
+time on your watch:
+
+```
+python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon -o lisbon.svg --at 21 June 17:00
+```
+
+The terminal shows the dial with the gnomon's shadow lying on it, and below it
+where the sun is, what the edge of the shadow reads on the ring of numbers in
+use, how far that is from your watch, and what the sheet's table of minutes
+makes of it. The same picture is written as `lisbon-shadow.svg`, beside the
+sheet; the sheet itself is left alone.
+
+The date is this year's unless a year follows the month (`21 June 2027 17:00`);
+`2027-06-21T17:00` and `5pm` work too. With `--utc-offset` the time is that
+standard time.
+
+The shadow is not drawn from the hour lines. It is cast from the gnomon as cut
+out, by a sun placed in the sky from the date and time (good to a few seconds
+of time between 1950 and 2050), so a reading that agrees with your watch is a
+real check of the layout. With the table's minutes added it should be within a
+minute of your watch. The table is worked out from that same sun, so here
+`--at` checks that the table is drawn and read correctly, not the astronomy
+behind it. What it cannot check is your handiwork: the dial must be level,
+aimed, and the gnomon upright.
 
 ## Making it
 

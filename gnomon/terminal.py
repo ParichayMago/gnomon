@@ -35,6 +35,22 @@ class _Canvas:
             a = 2 * math.pi * i / steps
             self.dot(x + r * math.cos(a), y + r * math.sin(a))
 
+    def shade(self, points: list[tuple[float, float]]) -> None:
+        """Stipple the inside of a polygon, thinly enough that lines still show through."""
+        edges = list(zip(points, points[1:] + points[:1]))
+        for py in range(0, self.rows * 4, 2):
+            y = py + 0.5
+            crossings = sorted(
+                x1 + (x2 - x1) * (y - y1) / (y2 - y1)
+                for (x1, y1), (x2, y2) in edges
+                if (y1 <= y) != (y2 <= y)
+            )
+            for start, end in zip(crossings[::2], crossings[1::2]):
+                first = max(0, math.ceil(start - 0.5))
+                for px in range(first, min(self.columns * 2, math.ceil(end - 0.5))):
+                    if (px + py // 2) % 2 == 0:
+                        self.dot(px, py)
+
     def write(self, x: float, y: float, text: str, centred: bool) -> None:
         row = math.floor(y) // 4
         column = math.floor(x) // 2 - (len(text) // 2 if centred else 0)
@@ -78,8 +94,11 @@ def preview(
         elif isinstance(s, Circle):
             canvas.circle(*at(s.x, s.y), s.r * scale)
         elif isinstance(s, Polygon):
-            for (x1, y1), (x2, y2) in zip(s.points, s.points[1:] + s.points[:1]):
-                canvas.line(*at(x1, y1), *at(x2, y2))
+            corners = [at(x, y) for x, y in s.points]
+            if s.shade:
+                canvas.shade(corners)
+            for (x1, y1), (x2, y2) in zip(corners, corners[1:] + corners[:1]):
+                canvas.line(x1, y1, x2, y2)
         elif isinstance(s, Text):
             canvas.write(*at(s.x, s.y), s.text, centred=s.anchor == "middle")
     return canvas.render()

@@ -7,6 +7,7 @@ these shapes.
 
 from __future__ import annotations
 
+import calendar
 import math
 import textwrap
 from dataclasses import dataclass
@@ -29,10 +30,21 @@ GNOMON_MAX_HEIGHT = 64
 GNOMON_X, GNOMON_Y = 18, 274  # the gnomon template's corner that goes on the dial centre
 TAB = 8
 
-NOTES_X, NOTES_Y = 92, 207
-NOTES_WRAP = 56  # characters per line that fit beside the gnomon template
+TITLE_X, TITLE_Y = 18, 17  # the corner of the page the round dial leaves free
+TITLE_ROOM = 80  # width for the title before it would reach the north arrow
+
+NOTES_X, NOTES_Y = 84, 205
+NOTES_WRAP = 59  # characters per line that fit beside the gnomon template
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+# The table of minutes to add: a row for each month, cut where the number changes.
+# Four years in a row even out how leap years shift the calendar against the sun.
+TABLE_YEARS = (2025, 2026, 2027, 2028)
+TABLE_LABELS = 8.5  # width of the month names
+TABLE_DAY = 3.26  # width of a day
+TABLE_CAP = 2.6  # extra width at each end of a row, so a number fits a one-day cell there
+TABLE_ROW = 3.5
+TABLE_SCALE = 3.6  # height of the day scales above and below the rows
 
 
 @dataclass(frozen=True)
@@ -59,6 +71,7 @@ class Circle:
 @dataclass(frozen=True)
 class Polygon:
     points: tuple[tuple[float, float], ...]
+    shade: bool = False  # a grey shadow lying under the rest, instead of solid black
 
 
 @dataclass(frozen=True)
@@ -115,9 +128,18 @@ def reading_note(dial: Dial) -> str:
     return note
 
 
-def correction_minutes(day: date) -> int:
-    """Minutes to add to the dial's reading on a date to allow for the equation of time."""
-    return round(-equation_of_time(day.timetuple().tm_yday))
+def minutes_to_add(dial: Dial, day: date) -> int:
+    """Minutes the sheet's table gives for a date, to add to the dial's reading.
+
+    They allow for the sun running fast or slow (the equation of time), which
+    is the same to within a quarter of a minute on that date every year.
+    """
+    fast = [
+        equation_of_time(date(year, day.month, day.day), dial.longitude)
+        for year in TABLE_YEARS
+        if (day.month, day.day) != (2, 29) or calendar.isleap(year)
+    ]
+    return round(-sum(fast) / len(fast))
 
 
 def gnomon_size(dial: Dial) -> tuple[float, float]:
@@ -132,12 +154,13 @@ def _polar(r: float, angle: float) -> tuple[float, float]:
     return CX + r * math.sin(a), CY - r * math.cos(a)
 
 
-def _inner_radius(dial: Dial) -> float:
+def inner_radius(dial: Dial) -> float:
+    """Radius of the innermost ring of numerals, where the hour lines end."""
     return R_OUTER - RING * len(ring_shifts(dial))
 
 
 def _numerals(dial: Dial) -> list[Text]:
-    inner = _inner_radius(dial)
+    inner = inner_radius(dial)
     angles = sorted(mark.angle for mark in dial.hour_marks)
     gap = math.radians(min(b - a for a, b in zip(angles, angles[1:])))
     # A two-digit numeral is about 1.1 em wide; shrink them where the midday lines are close.
@@ -164,7 +187,7 @@ def face_box(dial: Dial) -> tuple[float, float, float, float]:
 
 def face_shapes(dial: Dial) -> list:
     rings = len(ring_shifts(dial))
-    inner = _inner_radius(dial)
+    inner = inner_radius(dial)
     shapes: list = [Circle(CX, CY, R_OUTER, 0.5), Circle(CX, CY, 0.8, filled=True)]
     shapes += [Circle(CX, CY, inner + ring * RING, fine=ring > 0) for ring in range(rings)]
     for mark in dial.marks:
@@ -208,50 +231,92 @@ def gnomon_shapes(dial: Dial) -> list:
     ]
 
 
+def table_cells(dial: Dial, month: int) -> list[tuple[int, int, int]]:
+    """A month's row of the table: (first day, last day, minutes to add) for each cell."""
+    leap_year = next(year for year in TABLE_YEARS if calendar.isleap(year))
+    cells: list[tuple[int, int, int]] = []
+    for day in range(1, calendar.monthrange(leap_year, month)[1] + 1):
+        minutes = minutes_to_add(dial, date(leap_year, month, day))
+        if cells and cells[-1][2] == minutes:
+            cells[-1] = (cells[-1][0], day, minutes)
+        else:
+            cells.append((day, day, minutes))
+    return cells
+
+
+def table_shapes(dial: Dial, x: float, y: float) -> list:
+    """The table of minutes to add, with its top left corner at (x, y)."""
+    left = x + TABLE_LABELS
+    first_day = left + TABLE_CAP
+
+    def edge(day: int, last: int) -> float:
+        """Where the cell of `day` ends, in a month of `last` days."""
+        return first_day + day * TABLE_DAY + (TABLE_CAP if day == last else 0)
+
+    shapes: list = []
+    rows_top, rows_bottom = y + TABLE_SCALE, y + TABLE_SCALE + 12 * TABLE_ROW
+    for day in range(1, 32):
+        centre = first_day + (day - 0.5) * TABLE_DAY
+        numbered = day == 1 or day % 5 == 0
+        tick = 1.0 if numbered else 0.5
+        shapes.append(Line(centre, rows_top - tick, centre, rows_top, 0.15))
+        shapes.append(Line(centre, rows_bottom, centre, rows_bottom + tick, 0.15))
+        if numbered:
+            shapes.append(Text(centre, y + 1.3, str(day), 2.4))
+            shapes.append(Text(centre, rows_bottom + TABLE_SCALE - 1.3, str(day), 2.4))
+    for row, month in enumerate(MONTHS):
+        top = rows_top + row * TABLE_ROW
+        cells = table_cells(dial, row + 1)
+        last = cells[-1][1]
+        shapes.append(Text(x, top + TABLE_ROW / 2, month, 2.8, anchor="start"))
+        for across in (top, top + TABLE_ROW):
+            shapes.append(Line(left, across, edge(last, last), across, 0.15))
+        shapes.append(Line(left, top, left, top + TABLE_ROW, 0.15))
+        start = left
+        for _, until, minutes in cells:
+            end = edge(until, last)
+            shapes.append(Line(end, top, end, top + TABLE_ROW, 0.15))
+            shapes.append(Text((start + end) / 2, top + TABLE_ROW / 2, format_signed(minutes), 2.5))
+            start = end
+    return shapes
+
+
 def notes_shapes(dial: Dial, name: str | None) -> list:
-    x, y = NOTES_X, NOTES_Y
+    title = name or "Horizontal sundial"
+    # Bold capitals and lower case average about 0.6 em; a long title shrinks to stay clear.
+    size = min(5, round(TITLE_ROOM / (0.6 * len(title)), 1))
     shapes: list = [
-        Text(x, y, name or "Horizontal sundial", 5, anchor="start", bold=True),
-        Text(x, y + 6.5, format_place(dial), 3.2, anchor="start"),
+        Text(TITLE_X, TITLE_Y, title, size, anchor="start", bold=True),
+        Text(TITLE_X, TITLE_Y + 6.5, format_place(dial), 3.2, anchor="start"),
     ]
-    y += 14
+    x, y = NOTES_X, NOTES_Y
     paragraphs = [
         reading_note(dial),
-        f"Set the dial level with the arrow pointing true {dial.pole}. To aim it "
-        "without a compass, run gnomon again with --aim: it lists watch times and "
-        "the mark the shadow should lie on at each.",
-        "Cut out the gnomon, fold the tab and glue it upright on the thick line, "
-        "its dot on the centre of the dial. Stiff card keeps it straight.",
-        "Minutes to add to the reading during the year:",
+        f"Set the dial level with the arrow pointing true {dial.pole}. "
+        "To aim it with your watch, run gnomon again with --aim.",
+        "Back the gnomon with stiff card, cut it out, fold the tab and "
+        "glue it upright on the thick line, dot on the centre.",
+        "Minutes to add to the reading, by month and day:",
     ]
     for paragraph in paragraphs:
         for line in textwrap.wrap(paragraph, NOTES_WRAP):
             shapes.append(Text(x, y, line, 3.2, anchor="start"))
             y += 4.4
         y += 1.6
-
-    y -= 0.6
-    label_width, column = 10, 7.8
-    for i, month in enumerate(MONTHS):
-        shapes.append(Text(x + label_width + (i + 0.5) * column, y, month, 2.8))
-    for row, day in enumerate((1, 16), start=1):
-        shapes.append(Text(x, y + row * 4.2, f"day {day}", 2.8, anchor="start"))
-        for i in range(12):
-            value = format_signed(correction_minutes(date(2025, i + 1, day)))
-            shapes.append(Text(x + label_width + (i + 0.5) * column, y + row * 4.2, value, 2.8))
-    return shapes
+    return shapes + table_shapes(dial, x, y - 3)
 
 
 def sheet_shapes(dial: Dial, name: str | None = None) -> list:
     return face_shapes(dial) + gnomon_shapes(dial) + notes_shapes(dial, name)
 
 
-def to_svg(shapes: list) -> str:
+def to_svg(shapes: list, height: float = PAGE_HEIGHT) -> str:
+    """Draw the shapes on a page as wide as the sheet and `height` mm tall."""
     out = [
         '<?xml version="1.0" encoding="UTF-8"?>',
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{PAGE_WIDTH}mm" height="{PAGE_HEIGHT}mm" '
-        f'viewBox="0 0 {PAGE_WIDTH} {PAGE_HEIGHT}">',
-        f'<rect width="{PAGE_WIDTH}" height="{PAGE_HEIGHT}" fill="white"/>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{PAGE_WIDTH}mm" height="{height:g}mm" '
+        f'viewBox="0 0 {PAGE_WIDTH} {height:g}">',
+        f'<rect width="{PAGE_WIDTH}" height="{height:g}" fill="white"/>',
         '<g fill="none" stroke="black" stroke-linecap="round" stroke-linejoin="round" '
         'font-family="Helvetica, Arial, sans-serif">',
     ]
@@ -267,7 +332,8 @@ def to_svg(shapes: list) -> str:
             out.append(f'<circle cx="{s.x:.2f}" cy="{s.y:.2f}" r="{s.r:.2f}" {paint}/>')
         elif isinstance(s, Polygon):
             points = " ".join(f"{px:.2f},{py:.2f}" for px, py in s.points)
-            out.append(f'<polygon points="{points}" fill="black" stroke="none"/>')
+            fill = "#c4c4c4" if s.shade else "black"
+            out.append(f'<polygon points="{points}" fill="{fill}" stroke="none"/>')
         elif isinstance(s, Text):
             weight = ' font-weight="bold"' if s.bold else ""
             # Shift from the text's middle to its baseline; viewers disagree on baseline attributes.
