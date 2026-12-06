@@ -32,11 +32,26 @@ from gnomon.dial import (
     make_dial,
     max_hour_angle,
     shadow_angle,
+    shortest_shadow,
     solar_declination,
     sun_altitude,
     sun_coordinates,
 )
 from gnomon.pdf import text_width, to_pdf
+from gnomon.poster import (
+    OVERLAP,
+    STEP,
+    TILE_MARGIN,
+    describe_poster,
+    face_width,
+    key_shapes,
+    numeral_height,
+    plan,
+    poster_pages,
+    tile_shapes,
+    tile_window,
+    with_gnomon,
+)
 from gnomon.shadow import (
     describe,
     look,
@@ -61,12 +76,16 @@ from gnomon.sheet import (
     Line,
     Polygon,
     Text,
+    Window,
+    face_bounds,
     face_box,
     face_centre,
     face_shapes,
     gnomon_foot,
     gnomon_shapes,
+    gnomon_sheet_shapes,
     gnomon_size,
+    line_numerals,
     line_reach,
     minutes_to_add,
     notes_shapes,
@@ -292,15 +311,77 @@ class SheetTest(unittest.TestCase):
             self.assertLessEqual(base, 55)
             self.assertLessEqual(height, 64 + 1e-9)
 
-    def test_wall_gnomon_template_has_the_angle_the_wall_needs_and_fits(self):
-        for latitude, wall in [(38.72, 225), (38.72, 250), (2, 150), (-33.87, 20), (5, 5)]:
-            dial = make_dial(latitude, 0, wall=wall)
+    def test_wall_gnomon_is_long_enough_for_its_shadow_to_reach_the_numerals(self):
+        walls = [(38.72, 225), (38.72, 250), (2, 150), (-33.87, 20), (5, 5), (52, 180), (30, 180)]
+        walls += [(38.72, 0), (69.65, 180), (-33.87, 337.5)]
+        reached = 0
+        for latitude, wall in walls:
+            dial = make_dial(latitude, 0, utc_offset=0, summer_hours=1, wall=wall)
             base, height = gnomon_size(dial)
             self.assertAlmostEqual(math.degrees(math.atan2(height, base)), dial.gnomon_angle)
-            self.assertLessEqual(base, 55)
-            self.assertLessEqual(height, 64 + 1e-9)
-        label = [s.text for s in parts_shapes(self.wall) if isinstance(s, Text) and "Gnomon:" in s.text]
+            # It is never shorter than the one a flat dial has beside its steps.
+            self.assertGreaterEqual(base + 1e-9, min(55, 64 / math.tan(math.radians(dial.gnomon_angle))))
+            # It stands inside the numerals, on the line drawn for it.
+            thick = next(s for s in face_shapes(dial) if isinstance(s, Line) and s.width == 1.2)
+            self.assertAlmostEqual(math.dist((thick.x1, thick.y1), (thick.x2, thick.y2)), base)
+            room = line_reach(dial, dial.gnomon_line)
+            self.assertLessEqual(base, room - 3 + 1e-9)
+            # It is cut from a sheet of its own, and fits it.
+            for s in gnomon_sheet_shapes(dial):
+                if isinstance(s, Line):
+                    for x, y in ((s.x1, s.y1), (s.x2, s.y2)):
+                        self.assertTrue(10 <= x <= 200 and 28 <= y <= 281, (latitude, wall, s))
+            # Where neither the face nor the sheet holds it back, the shortest shadow of
+            # the year reaches the numerals along every line, and no longer one is cut.
+            shortest = [
+                (line_reach(dial, mark.angle), base * shortest_shadow(dial, dial.hour_angle(mark.time)))
+                for mark in dial.marks
+                if shortest_shadow(dial, dial.hour_angle(mark.time))
+            ]
+            if base < room - 3 - 1e-6 and base > 55:
+                reached += 1
+                self.assertTrue(all(tip >= reach - 1e-6 for reach, tip in shortest), (latitude, wall))
+                self.assertTrue(any(abs(tip - reach) < 1e-6 for reach, tip in shortest), (latitude, wall))
+        self.assertGreaterEqual(reached, 4)
+        # On the wall in Lisbon that makes it more than twice as long as a flat dial's.
+        base, height = gnomon_size(self.wall)
+        self.assertAlmostEqual(base, 127.7, delta=0.05)
+        self.assertAlmostEqual(height, 84.5, delta=0.05)
+        for hour in (12, 13, 14, 15, 16, 17):
+            when = datetime(2026, 12, 21, hour, 0, tzinfo=timezone.utc)
+            moment = look(self.wall, when)
+            self.assertGreaterEqual(math.hypot(*moment.tip), line_reach(self.wall, moment.angle))
+        # A flat dial's is as it was: it shares the sheet of steps.
+        self.assertEqual(gnomon_size(self.dial), (55, 55 * math.tan(math.radians(38.72))))
+        label = [s.text for s in gnomon_sheet_shapes(self.wall) if isinstance(s, Text) and "Gnomon:" in s.text]
         self.assertEqual(label, ["Gnomon: 33.5° at the dot"])
+        self.assertEqual([s for s in parts_shapes(self.wall) if isinstance(s, Text) and "Gnomon:" in s.text], [])
+
+    def test_wall_dial_has_a_sheet_of_steps_and_a_sheet_for_its_gnomon(self):
+        dial_sheet, steps, gnomon = sheet_pages(self.wall, "Lisbon")
+        self.assertEqual(len(sheet_pages(self.dial, "Lisbon")), 2)
+        words = " ".join(s.text for s in dial_sheet if isinstance(s, Text))
+        self.assertIn("The gnomon is on the last two sheets. It stands square on the thick line", words)
+        words = " ".join(s.text for s in steps if isinstance(s, Text))
+        self.assertIn("Cut out the gnomon, which has the next sheet to itself, and the prop.", words)
+        self.assertIn("A gnomon this size wants thin card, not paper, but nothing thicker", words)
+        # The steps have the prop, larger for a larger gnomon, and the square; not the gnomon.
+        self.assertEqual(sum(isinstance(s, Line) and s.dashed for s in steps), 1)
+        self.assertEqual(sum(isinstance(s, Text) and s.text.startswith("Print check") for s in steps), 1)
+        for sheet in (dial_sheet, steps):
+            self.assertIn("the same size on the two sheets that have one.", " ".join(
+                s.text for s in sheet if isinstance(s, Text)))
+        self.assertNotIn("Print check", " ".join(s.text for s in gnomon if isinstance(s, Text)))
+        prop = [s for s in steps if isinstance(s, Line) and s.width == 0.4 and s.y1 == s.y2]
+        self.assertAlmostEqual(max(abs(s.x2 - s.x1) for s in prop), 90)
+        self.assertEqual([s.text for s in gnomon if isinstance(s, Text)][:2],
+                         ["Gnomon", "For Lisbon: 38.72° N, 9.14° W, wall facing 225° (south-west)"])
+        self.assertEqual(sum(isinstance(s, Line) and s.dashed for s in gnomon), 3)
+        # A flat dial's steps are for paper, with the gnomon beside them.
+        words = " ".join(s.text for s in sheet_pages(self.dial)[1] if isinstance(s, Text))
+        self.assertIn("Plain paper will do and thin card is better", words)
+        self.assertIn("Cut out the gnomon and the prop.", words)
+        self.assertIn("with how to make it", " ".join(s.text for s in sheet_pages(self.dial)[0] if isinstance(s, Text)))
 
     def test_gnomon_is_cut_as_two_mirrored_triangles_with_a_foot_each(self):
         dials = [make_dial(latitude, 0) for latitude in (15, 38.72, -52, 85)]
@@ -372,7 +453,7 @@ class SheetTest(unittest.TestCase):
             return sides, caption
 
         for dial in (self.dial, self.wall, make_dial(85, 0), make_dial(15, 0)):
-            for shapes in sheet_pages(dial, "Lisbon"):
+            for shapes in sheet_pages(dial, "Lisbon")[:2]:
                 sides, caption = squares(shapes)
                 self.assertEqual(len(caption), 1)
                 self.assertEqual(len(sides), 4)
@@ -486,8 +567,8 @@ class SheetTest(unittest.TestCase):
         dials = [self.dial, self.wall, make_dial(85, 0), make_dial(15, 0), make_dial(49.3, 0)]
         for dial in dials:
             for name in (None, long_name):
-                dial_sheet, gnomon_sheet = sheet_pages(dial, name)
-                for s in dial_sheet + gnomon_sheet:
+                dial_sheet, gnomon_sheet, *own_sheet = sheet_pages(dial, name)
+                for s in sum(sheet_pages(dial, name), []):
                     if isinstance(s, Text):
                         self.assertLess(right(s), 200, (dial.latitude, s))
                 # Beside the notes, the caption of the check square stops short of them.
@@ -717,6 +798,436 @@ class PdfTest(unittest.TestCase):
         # The shadow is grey and lies under the face, which is drawn after it.
         self.assertLess(drawing.index("0.769 g\n"), drawing.index(" c\ns\n"))
         self.assertRegex(drawing, r"0\.769 g\n\S+ \S+ m (\S+ \S+ l )+f\n")
+
+
+class PosterTest(unittest.TestCase):
+    def setUp(self):
+        self.wall = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1, wall=225)
+        self.flat = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1)
+
+    def enlarged(self, dial, sheets):
+        poster = plan(dial, sheets)
+        return with_gnomon(dial, poster), poster
+
+    def test_plan_is_the_biggest_dial_on_as_few_sheets_as_make_it(self):
+        grids = {sheets: plan(self.wall, sheets) for sheets in range(2, 31)}
+        for sheets, (columns, rows) in {2: (2, 1), 4: (2, 2), 6: (3, 2), 12: (4, 3), 20: (5, 4)}.items():
+            self.assertEqual((grids[sheets].columns, grids[sheets].rows), (columns, rows))
+        # Sheets that would add nothing worth their trimming and gluing are left out.
+        for sheets, enough in {3: 2, 5: 4, 7: 6, 9: 6, 10: 6, 13: 12}.items():
+            self.assertEqual(grids[sheets], grids[enough])
+        left, top, right, bottom = face_bounds(self.wall)
+        for sheets, poster in grids.items():
+            self.assertLessEqual(poster.sheets, sheets)
+            self.assertGreaterEqual(poster.scale, grids[max(2, sheets - 1)].scale)
+            self.assertLessEqual((right - left) * poster.scale, poster.size[0] + 1e-9)
+            self.assertLessEqual((bottom - top) * poster.scale, poster.size[1] + 1e-9)
+        # Six sheets make the dial three times as wide as one does, and its numbers as tall.
+        six = grids[6]
+        self.assertAlmostEqual(six.scale, 2.955, places=3)
+        self.assertAlmostEqual(face_width(six), 514, delta=0.5)
+        self.assertAlmostEqual(numeral_height(self.wall, six), 12.7, delta=0.05)
+        self.assertEqual((plan(self.flat, 6).columns, plan(self.flat, 6).rows), (3, 2))
+
+    def test_sheets_show_the_whole_face_and_the_edge_of_their_neighbours_again(self):
+        for dial, sheets in [(self.wall, 6), (self.wall, 2), (self.flat, 4), (self.wall, 12)]:
+            poster = plan(dial, sheets)
+            windows = {
+                (column, row): tile_window(dial, poster, column, row)
+                for column in range(poster.columns)
+                for row in range(poster.rows)
+            }
+            for (column, row), window in windows.items():
+                # A window keeps inside the margins of its sheet and enlarges alike.
+                self.assertEqual((window.left, window.top), (TILE_MARGIN, TILE_MARGIN))
+                self.assertEqual((window.right, window.bottom), (210 - TILE_MARGIN, 297 - TILE_MARGIN))
+                self.assertEqual(window.scale, poster.scale)
+                self.assertEqual(list(window.shapes), face_shapes(dial))
+                # Lay the sheets a step apart and each shows the face in the same place:
+                # the picture runs on from sheet to sheet.
+                x, y = window.on_page(CX, CY)
+                first_x, first_y = windows[0, 0].on_page(CX, CY)
+                self.assertAlmostEqual(x + column * STEP[0], first_x)
+                self.assertAlmostEqual(y + row * STEP[1], first_y)
+            # A step is less than a window is wide, by the strip two sheets both show.
+            self.assertEqual(210 - 2 * TILE_MARGIN - STEP[0], OVERLAP)
+            self.assertEqual(297 - 2 * TILE_MARGIN - STEP[1], OVERLAP)
+            # Every corner of the face is in some window, and the face is in the middle.
+            left, top, right, bottom = face_bounds(dial)
+            for x, y in [(left, top), (right, top), (left, bottom), (right, bottom), (CX, CY)]:
+                shown = 0
+                for window in windows.values():
+                    on_x, on_y = window.on_page(x, y)
+                    shown += (
+                        window.left - 1e-9 <= on_x <= window.right + 1e-9
+                        and window.top - 1e-9 <= on_y <= window.bottom + 1e-9
+                    )
+                self.assertGreaterEqual(shown, 1, (sheets, x, y))
+            before = windows[0, 0].on_page(left, top)
+            after = windows[poster.columns - 1, poster.rows - 1].on_page(right, bottom)
+            self.assertAlmostEqual(before[0] - TILE_MARGIN, 210 - TILE_MARGIN - after[0])
+            self.assertAlmostEqual(before[1] - TILE_MARGIN, 297 - TILE_MARGIN - after[1])
+
+    def test_sheets_are_marked_for_cutting_and_joining(self):
+        dial, poster = self.enlarged(self.wall, 6)
+        long_name = "Lisbon, on the windowsill of the room that faces the river and the bridge"
+        for row in range(2):
+            for column in range(3):
+                shapes = tile_shapes(dial, long_name, poster, column, row)
+                self.assertIsInstance(shapes[0], Window)
+                lines = [s for s in shapes if isinstance(s, Line)]
+                texts = [s for s in shapes if isinstance(s, Text)]
+                self.assertEqual(texts[0].text, f"{long_name}: sheet {'AB'[row]}{column + 1}")
+                # A line to cut along on the side that lies over another sheet.
+                down = [s for s in lines if s.x1 == s.x2 == TILE_MARGIN]
+                across = [s for s in lines if s.y1 == s.y2 == TILE_MARGIN]
+                self.assertEqual(len(down), column > 0)
+                self.assertEqual(len(across), row > 0)
+                self.assertEqual(sum(s.text == "cut" for s in texts), (column > 0) + (row > 0))
+                for s in down:
+                    self.assertEqual((s.y1, s.y2), (10, 287))
+                for s in across:
+                    self.assertEqual((s.x1, s.x2), (10, 200))
+                # Two short marks in the margins where the cut edge of the next sheet comes,
+                # so far inside the window that the strip both show is covered.
+                marks = [s for s in lines if s.x1 == s.x2 == 210 - TILE_MARGIN - OVERLAP]
+                self.assertEqual(len(marks), 2 * (column < 2))
+                for s in marks:
+                    self.assertTrue(s.y2 <= TILE_MARGIN or s.y1 >= 297 - TILE_MARGIN)
+                marks = [s for s in lines if s.y1 == s.y2 == 297 - TILE_MARGIN - OVERLAP]
+                self.assertEqual(len(marks), 2 * (row < 1))
+                for s in marks:
+                    self.assertTrue(s.x2 <= TILE_MARGIN or s.x1 >= 210 - TILE_MARGIN)
+                # What is in the margins keeps clear of the edge of the sheet and of itself.
+                for s in lines:
+                    for x, y in ((s.x1, s.y1), (s.x2, s.y2)):
+                        self.assertTrue(10 <= x <= 200 and 10 <= y <= 287, s)
+                in_top_margin = sorted(
+                    (s.x - (text_width(s.text, s.size) / 2 if s.anchor == "middle" else 0),
+                     s.x + text_width(s.text, s.size) * (0.5 if s.anchor == "middle" else 1))
+                    for s in texts if s.y < TILE_MARGIN
+                )
+                for (_, right), (left, _) in zip(in_top_margin, in_top_margin[1:]):
+                    self.assertLess(right + 3, left)
+                for s in texts:
+                    self.assertTrue(10 <= s.y - s.size / 2 and s.y + s.size / 2 <= 287, s)
+                    outside = s.y < TILE_MARGIN or s.x < TILE_MARGIN
+                    self.assertTrue(outside, s)
+
+    def test_gnomon_is_enlarged_with_the_dial_as_far_as_one_sheet_holds_it(self):
+        # Whether it is as much enlarged as the face, and whether it fills its sheet.
+        cases = [(self.flat, 6, True, False), (self.flat, 12, False, True)]
+        cases += [(make_dial(49.3, 0), 4, True, False), (make_dial(49.3, 0), 6, False, True)]
+        cases += [(make_dial(15, 0), 12, True, False), (make_dial(85, 0), 30, False, True)]
+        cases += [(self.wall, 2, False, False), (self.wall, 6, False, False), (self.wall, 12, False, True)]
+        cases += [(make_dial(-33.87, 151.21, 10, wall=337.5), 20, False, True)]
+        cases += [(make_dial(5, 0, wall=5), 4, True, False)]
+        for usual, sheets, whole, fills in cases:
+            dial, poster = self.enlarged(usual, sheets)
+            self.assertEqual(dial.gnomon_part == 1, whole, (usual.latitude, sheets))
+            self.assertLessEqual(dial.gnomon_part, 1)
+            self.assertEqual(replace(dial, gnomon_part=1.0), usual)
+            shapes = gnomon_sheet_shapes(dial, "Lisbon", poster.scale)
+            lines = [s for s in shapes if isinstance(s, Line)]
+            for s in lines:
+                for x, y in ((s.x1, s.y1), (s.x2, s.y2)):
+                    self.assertTrue(10 <= x <= 200 and 26 <= y <= 280, (usual.latitude, sheets, s))
+            label = next(s for s in shapes if isinstance(s, Text) and s.text.startswith("Gnomon:"))
+            self.assertLessEqual(label.y + label.size / 2, 287)
+            # As big as the sheet lets it be, it reaches both sides or top and bottom.
+            xs = [x for s in lines for x in (s.x1, s.x2)]
+            ys = [y for s in lines for y in (s.y1, s.y2)]
+            filled = math.isclose(max(xs) - min(xs), 186, abs_tol=0.01) or math.isclose(
+                max(ys) - min(ys), 249, abs_tol=0.01
+            )
+            self.assertEqual(filled, fills, (usual.latitude, sheets))
+            # It is the same shape as on one sheet: three folds from the dot, at its angle.
+            folds = sorted((s for s in lines if s.dashed), key=lambda s: math.dist((s.x1, s.y1), (s.x2, s.y2)))
+            self.assertEqual(len(folds), 3)
+            dot = (folds[0].x1, folds[0].y1)
+            base, height = gnomon_size(dial)
+            for fold, length in zip(folds, (base, base, math.hypot(base, height))):
+                self.assertEqual((fold.x1, fold.y1), dot)
+                self.assertAlmostEqual(math.dist(dot, (fold.x2, fold.y2)), length * poster.scale)
+            edge = folds[2]
+            for foot in folds[:2]:
+                turn = math.atan2(foot.y2 - dot[1], foot.x2 - dot[0]) - math.atan2(edge.y2 - dot[1], edge.x2 - dot[0])
+                self.assertAlmostEqual(abs((math.degrees(turn) + 180) % 360 - 180), dial.gnomon_angle)
+            # And it is as long as the thick line it stands on, on the enlarged face.
+            thick = next(s for s in face_shapes(dial) if isinstance(s, Line) and s.width == 1.2)
+            self.assertAlmostEqual(math.dist((thick.x1, thick.y1), (thick.x2, thick.y2)), base)
+        # A wall dial's gnomon stands out from the wall, so it is not made as long as a
+        # sheet could hold. It is never shorter than the dial has on one sheet, nor than
+        # the one a flat dial would have, enlarged: on six sheets 16 cm, standing 11 cm out.
+        lengths = {}
+        for sheets in (2, 4, 6, 12, 20):
+            dial, poster = self.enlarged(self.wall, sheets)
+            lengths[sheets] = gnomon_size(dial)[0] * poster.scale
+        self.assertAlmostEqual(lengths[2], gnomon_size(self.wall)[0])
+        self.assertAlmostEqual(lengths[4], gnomon_size(self.wall)[0])
+        self.assertAlmostEqual(lengths[6], 55 * plan(self.wall, 6).scale)
+        self.assertAlmostEqual(lengths[6], 162.5, delta=0.05)
+        self.assertLess(max(lengths.values()), 175)
+        dial, poster = self.enlarged(self.wall, 6)
+        self.assertAlmostEqual(gnomon_size(dial)[1] * poster.scale, 107.5, delta=0.05)
+
+    def test_smaller_gnomon_changes_nothing_but_the_length_of_the_shadow(self):
+        dial, poster = self.enlarged(self.wall, 12)
+        self.assertLess(dial.gnomon_part, 0.5)
+        # The face keeps its centre, its frame and the numerals round it.
+        self.assertEqual(face_centre(dial), face_centre(self.wall))
+        usual = [s for s in face_shapes(self.wall) if isinstance(s, Text)]
+        here = [s for s in face_shapes(dial) if isinstance(s, Text)]
+        self.assertEqual([s for s in here if s not in line_numerals(dial)], usual)
+        self.assertEqual([s for s in here if s not in usual], line_numerals(dial))
+        for hour in (11, 13, 15, 17):
+            when = datetime(2026, 12, 21, hour, 0, tzinfo=timezone.utc)
+            usual, small = look(self.wall, when), look(dial, when)
+            self.assertAlmostEqual(small.angle, usual.angle)
+            self.assertAlmostEqual(math.hypot(*small.tip), math.hypot(*usual.tip) * dial.gnomon_part)
+            self.assertEqual(describe(dial, small), describe(self.wall, usual))
+
+    def test_hours_are_numbered_again_where_the_shortest_shadow_ends(self):
+        # Not under a gnomon as long as the face has room for, nor on a flat dial.
+        self.assertEqual(line_numerals(self.wall), [])
+        self.assertEqual(line_numerals(self.enlarged(self.flat, 12)[0]), [])
+        dial, poster = self.enlarged(self.wall, 6)
+        numerals = line_numerals(dial)
+        self.assertEqual([s.text for s in numerals], ["12", "13", "14", "15", "16", "17", "18"])
+        centre = face_centre(dial)
+        marks = {int(mark.time): mark for mark in dial.hour_marks}
+        room = 0.66 * 6 + 0.8
+        for numeral in numerals:
+            # Winter time, as the inner band of the frame shows it, in the same lettering.
+            self.assertEqual((numeral.size, numeral.bold, numeral.anchor), (6, False, "middle"))
+            mark = marks[int(numeral.text)]
+            along = math.degrees(math.atan2(numeral.x - centre[0], centre[1] - numeral.y))
+            self.assertAlmostEqual(turn(along - mark.angle), 0)
+            out = math.dist(centre, (numeral.x, numeral.y))
+            # Far enough short of the frame to be worth having, and clear of the gnomon.
+            self.assertLessEqual(out + room + 15, line_reach(dial, mark.angle))
+            self.assertGreater(out - room, gnomon_size(dial)[0])
+            # No shadow of the year ends short of it on its line.
+            shortest = gnomon_size(dial)[0] * shortest_shadow(dial, dial.hour_angle(mark.time))
+            self.assertAlmostEqual(out - room - shortest, 1)
+        # In midwinter the shadow ends within a centimetre or two of its number, on six sheets.
+        for hour in (13, 14, 15, 16, 17):
+            moment = look(dial, datetime(2026, 12, 21, hour, 0, tzinfo=timezone.utc))
+            numeral = next(s for s in numerals if s.text == str(hour))
+            gap = math.dist(centre, (numeral.x, numeral.y)) - room - math.hypot(*moment.tip)
+            self.assertTrue(0 < gap * poster.scale < 10, (hour, gap * poster.scale))
+            # Without them it was a long way to the numbers of the frame.
+            self.assertGreater((line_reach(dial, moment.angle) - math.hypot(*moment.tip)) * poster.scale, 100)
+        # They keep apart from one another.
+        for a, b in zip(numerals, numerals[1:]):
+            self.assertGreater(math.dist((a.x, a.y), (b.x, b.y)), 1.6 * 6)
+        # No line of the dial runs through one: each is left out where it would.
+        lines = [s for s in face_shapes(dial) if isinstance(s, Line)]
+        for numeral in numerals:
+            for s in lines:
+                length = math.dist((s.x1, s.y1), (s.x2, s.y2))
+                part = ((numeral.x - s.x1) * (s.x2 - s.x1) + (numeral.y - s.y1) * (s.y2 - s.y1)) / length**2
+                part = max(0, min(1, part))
+                nearest = (s.x1 + part * (s.x2 - s.x1), s.y1 + part * (s.y2 - s.y1))
+                self.assertGreaterEqual(math.dist(nearest, (numeral.x, numeral.y)), room - 1e-6, (numeral, s))
+            # Its own line goes on beyond it, in two pieces, to the frame.
+            mark = marks[int(numeral.text)]
+            pieces = [
+                s for s in lines
+                if s.width == 0.45
+                and abs(turn(math.degrees(math.atan2(s.x2 - s.x1, s.y1 - s.y2)) - mark.angle)) < 1e-6
+            ]
+            self.assertEqual(len(pieces), 2)
+            self.assertAlmostEqual(
+                max(math.dist(centre, (s.x2, s.y2)) for s in pieces), line_reach(dial, mark.angle)
+            )
+        # Nothing else about the lines changes: unbroken, they are those of the dial on one sheet.
+        whole = [s for s in face_shapes(self.wall) if isinstance(s, Line) and s.width in (0.45, 0.25, 0.15)]
+        broken = [s for s in lines if s.width in (0.45, 0.25, 0.15)]
+        self.assertGreater(len(broken), len(whole) + len(numerals))
+        for s in broken:
+            self.assertTrue(
+                any(
+                    math.isclose(math.dist((w.x1, w.y1), (s.x1, s.y1)) + math.dist((s.x1, s.y1), (s.x2, s.y2))
+                                 + math.dist((s.x2, s.y2), (w.x2, w.y2)),
+                                 math.dist((w.x1, w.y1), (w.x2, w.y2)), abs_tol=1e-6)
+                    and w.width == s.width
+                    for w in whole
+                ),
+                s,
+            )
+
+    def test_first_sheet_says_how_to_join_the_others_and_keeps_the_notes(self):
+        dial, poster = self.enlarged(self.wall, 6)
+        shapes = key_shapes(dial, "Lisbon", poster)
+        words = " ".join(s.text for s in shapes if isinstance(s, Text))
+        for note in (
+            "The dial is on the next 6 sheets, 3 across and 2 down, named as in the plan.",
+            "Joined, they make a dial 51 cm wide.",
+            "On each sheet with a line down its left side, cut off the left margin along the line.",
+            "Glue each row together from the left",
+            "On each row but the top one, cut off the top margin along the line across it.",
+            "Glue each row over the one above",
+            "Make the gnomon from the last two sheets and glue it on.",
+            "The gnomon is on the last two sheets. It stands square on the thick line",
+            "Hang the dial flat on the wall with its arrow at the top",
+            "Minutes to add to the reading, by month and day:",
+            "Print check: this square should be as wide as it is tall (50 mm at full size).",
+        ):
+            self.assertIn(note, words)
+        self.assertNotIn("both sheets", words)
+        for month in MONTHS:
+            self.assertIn(month, [s.text for s in shapes if isinstance(s, Text)])
+        # The notes and the table are where they are under a dial on one sheet.
+        usual = {(s.x, s.y, s.text) for s in notes_shapes(self.wall, "Lisbon") if isinstance(s, Text)}
+        here = {(s.x, s.y, s.text) for s in shapes if isinstance(s, Text)}
+        self.assertEqual(usual - here, set())
+        self.assertIn(
+            "So the hours are numbered again along their lines, where the shortest shadow of the "
+            "year ends. Those numbers show the same time as the inner numbers of the frame.",
+            words,
+        )
+        solar, layout = self.enlarged(make_dial(38.72, -9.14, wall=225), 6)
+        self.assertIn(
+            "the same time as the numbers of the frame.",
+            " ".join(s.text for s in key_shapes(solar, None, layout) if isinstance(s, Text)),
+        )
+        whole, layout = self.enlarged(self.flat, 4)
+        self.assertNotIn(
+            "numbered again", " ".join(s.text for s in key_shapes(whole, None, layout) if isinstance(s, Text))
+        )
+        # The plan shows the joined dial in small, ruled into its sheets and named.
+        (small,) = [s for s in shapes if isinstance(s, Window)]
+        self.assertAlmostEqual((small.right - small.left) / (small.bottom - small.top), poster.size[0] / poster.size[1])
+        self.assertAlmostEqual(small.scale / poster.scale, (small.right - small.left) / poster.size[0])
+        self.assertEqual(small.corner, tile_window(dial, poster, 0, 0).corner)
+        self.assertLessEqual(small.right, 192)
+        names = [s for s in shapes if isinstance(s, Text) and s.bold and len(s.text) == 2]
+        self.assertEqual([s.text for s in names], ["A1", "A2", "A3", "B1", "B2", "B3"])
+        for name in names:
+            self.assertTrue(small.left < name.x < small.right and small.top < name.y < small.bottom)
+        ruled = [s for s in shapes if isinstance(s, Line) and small.left <= s.x1 <= small.right
+                 and small.top <= s.y1 <= small.bottom]
+        self.assertEqual(len(ruled), 4 + 3)
+        # Nothing reaches down to the notes, however many sheets there are.
+        for sheets in (2, 6, 20, 30):
+            for usual in (self.wall, self.flat):
+                dial, poster = self.enlarged(usual, sheets)
+                shapes = key_shapes(dial, None, poster)
+                joining = [s for s in shapes if isinstance(s, Text) and 30 < s.y < 200 and s.x < 100]
+                self.assertLess(max(s.y for s in joining), 200)
+                self.assertLess(max(s.x + text_width(s.text, s.size) for s in joining), 108)
+                (small,) = [s for s in shapes if isinstance(s, Window)]
+                self.assertLess(small.bottom, 200)
+        # Sheets in a single row are not told to join rows.
+        dial, poster = self.enlarged(self.wall, 2)
+        words = " ".join(s.text for s in key_shapes(dial, None, poster) if isinstance(s, Text))
+        self.assertIn("Glue the sheets together from the left", words)
+        self.assertNotRegex(words, r"\brows?\b")
+        self.assertIn("2 across and 1 down", words)
+
+    def test_pages_are_the_notes_the_sheets_row_by_row_and_the_gnomon(self):
+        dial, poster = self.enlarged(self.wall, 6)
+        pages = poster_pages(dial, "Lisbon", poster)
+        self.assertEqual(len(pages), 9)
+        labels = [next(s.text for s in page if isinstance(s, Text)) for page in pages]
+        self.assertEqual(labels[1:7], [f"Lisbon: sheet {name}" for name in ("A1", "A2", "A3", "B1", "B2", "B3")])
+        self.assertEqual((labels[0], labels[7], labels[8]), ("Lisbon", "Gnomon", "Gnomon"))
+        steps = " ".join(s.text for s in pages[7] if isinstance(s, Text))
+        self.assertIn("Cut out the gnomon, which has the next sheet to itself, and the prop.", steps)
+        self.assertIn("A gnomon this size wants thin card, not paper, but nothing thicker", steps)
+        self.assertNotIn("Print check", steps)
+        # The gnomon is not on the sheet of steps too; its prop is, larger than for a small one.
+        self.assertEqual(sum(isinstance(s, Line) and s.dashed for s in pages[7]), 1)
+        self.assertEqual(sum(isinstance(s, Line) and s.dashed for s in pages[8]), 3)
+        prop = [s for s in pages[7] if isinstance(s, Line) and s.width == 0.4 and s.y1 == s.y2 and s.x1 != s.x2]
+        self.assertAlmostEqual(max(abs(s.x2 - s.x1) for s in prop), 90)
+        # Everything but the windows keeps inside the margins of every sheet.
+        long_name = "Lisbon, on the windowsill of the room that faces the river and the bridge"
+        for usual, sheets in [(self.wall, 6), (self.flat, 12), (make_dial(85, 0), 30), (make_dial(15, 0), 2)]:
+            dial, poster = self.enlarged(usual, sheets)
+            for page in poster_pages(dial, long_name, poster):
+                for s in page:
+                    if isinstance(s, Line):
+                        for x, y in ((s.x1, s.y1), (s.x2, s.y2)):
+                            self.assertTrue(10 <= x <= 200 and 10 <= y <= 290, (usual.latitude, s))
+                    elif isinstance(s, Text):
+                        left = s.x - (text_width(s.text, s.size, s.bold) / 2 if s.anchor == "middle" else 0)
+                        right = left + text_width(s.text, s.size, s.bold)
+                        self.assertTrue(10 <= left and right <= 200, (usual.latitude, s))
+                        self.assertTrue(10 <= s.y - s.size / 2 and s.y + s.size / 2 <= 290, (usual.latitude, s))
+                    elif isinstance(s, Window):
+                        self.assertTrue(15 <= s.left < s.right <= 195 and 15 <= s.top < s.bottom <= 282)
+
+    def test_pdf_shows_each_sheet_through_its_window_and_enlarged(self):
+        dial, poster = self.enlarged(self.wall, 6)
+        pages = poster_pages(dial, "Lisbon", poster)
+        drawings = pdf_pages(to_pdf(pages, title="Lisbon"))
+        self.assertEqual(len(drawings), 9)
+        usual = pdf_pages(to_pdf([face_shapes(dial)]))[0].split("1 J 1 j\n")[1]
+        for page, drawing in zip(pages[1:7], drawings[1:7]):
+            window = page[0]
+            corner = " ".join(f"{v:.3f}".rstrip("0").rstrip(".") for v in window.on_page(0, 0))
+            scale = f"{poster.scale:.6f}"
+            opening = f"1 J 1 j\nq\n15 15 180 267 re W n\n{scale} 0 0 {scale} {corner} cm\n"
+            self.assertIn(opening, drawing)
+            # Inside the window the face is drawn just as on one sheet; the marks come after.
+            inside, after = drawing.split(opening)[1].split("Q\n")
+            self.assertEqual(inside, usual)
+            self.assertIn("(Lisbon: sheet ", after)
+            self.assertEqual(drawing.count("q\n"), drawing.count("Q\n"))
+        # The plan on the first sheet is a window too, and makes the face smaller.
+        small = f"{poster.scale * 26 / STEP[0]:.6f}"
+        self.assertLess(float(small), 0.5)
+        self.assertRegex(drawings[0], rf"q\n112 43 \S+ \S+ re W n\n{small} 0 0 {small} \S+ \S+ cm\n")
+        for drawing in drawings[7:]:
+            self.assertNotIn("q\n", drawing)
+
+    def test_report_says_how_big_the_dial_is(self):
+        dial, poster = self.enlarged(self.wall, 6)
+        self.assertEqual(
+            describe_poster(dial, poster, 6),
+            [
+                "On 6 sheets (3 across, 2 down): a dial 51 cm wide with numbers 13 mm tall.",
+                "The gnomon is 43% of full length; hours are numbered along the lines too.",
+            ],
+        )
+        self.assertEqual(
+            describe_poster(dial, poster, 9)[1],
+            "9 sheets would be no bigger. The gnomon is 43% of full length.",
+        )
+        whole, layout = self.enlarged(self.flat, 4)
+        self.assertEqual(len(describe_poster(whole, layout, 4)), 1)
+        flat, layout = self.enlarged(self.flat, 12)
+        self.assertEqual(describe_poster(flat, layout, 12)[1], "The gnomon is 76% of full length.")
+        dial, poster = self.enlarged(self.wall, 12)
+        self.assertEqual(
+            describe_poster(dial, poster, 12),
+            [
+                "On 12 sheets (4 across, 3 down): a dial 69 cm wide with numbers 17 mm tall.",
+                "The gnomon is 34% of full length; hours are numbered along the lines too.",
+            ],
+        )
+        # Whatever there is to say, it takes two lines of a terminal at most.
+        for sentence in describe_poster(dial, plan(self.wall, 30), 30) + describe_poster(dial, poster, 14):
+            self.assertLessEqual(len(sentence), 80)
+        long_name = "Lisbon, on the windowsill of the room that faces the river and the bridge"
+        dials = [self.wall, self.flat, make_dial(69.65, 18.96, utc_offset=1, summer_hours=1)]
+        dials += [make_dial(-33.87, 151.21, utc_offset=10, wall=337.5), make_dial(-33.87, 151.21, 10)]
+        dials += [make_dial(69.65, 18.96, utc_offset=1, summer_hours=1, wall=180)]
+        for usual in dials:
+            dial, poster = self.enlarged(usual, 12)
+            for columns, lines in [(80, 24), (50, 40), (200, 60), (120, 24)]:
+                for name in (None, long_name):
+                    out = report(dial, name, Path("dial.pdf"), columns, lines, poster, 14)
+                    self.assertLessEqual(len(out), lines - 1, (usual.latitude, columns, name))
+                    self.assertLessEqual(max(map(len, out)), columns)
+                    text = " ".join(" ".join(out).split())
+                    self.assertIn("14 sheets would be no bigger.", text)
+                    self.assertIn(
+                        "Wrote dial.pdf (15 A4 pages: notes, the dial in 12 pieces, and the gnomon).",
+                        text,
+                    )
 
 
 class WallFaceTest(unittest.TestCase):
@@ -1210,19 +1721,12 @@ class ShadowTest(unittest.TestCase):
 
     def test_wall_shadows_are_short_in_winter_and_long_in_summer(self):
         # Which is why winter time has the inner band of numerals on a wall dial.
-        quarter_lines_start = min(
-            math.hypot(s.x1 - face_centre(self.wall)[0], s.y1 - face_centre(self.wall)[1])
-            for s in face_shapes(self.wall)
-            if isinstance(s, Line) and s.width == 0.15
-        )
         for hour in (12, 13, 14, 15, 16):
             winter = self.look_at_wall(2026, 12, 21, hour, 0)
             summer = self.look_at_wall(2026, 6, 21, hour + 1, 0)
             self.assertGreater(math.hypot(*summer.tip), 1.5 * math.hypot(*winter.tip))
-            # The winter shadow ends far short of the numerals, but well among the
-            # quarter-hour lines, so it can still be read to the minute where it ends.
-            self.assertLess(math.hypot(*winter.tip), 0.7 * line_reach(self.wall, winter.angle))
-            self.assertGreater(math.hypot(*winter.tip), quarter_lines_start + 15)
+            # The gnomon is long enough for even the winter shadow to reach the numerals.
+            self.assertGreaterEqual(math.hypot(*winter.tip), line_reach(self.wall, winter.angle))
 
     def test_describes_the_sun_behind_or_grazing_the_wall(self):
         out = describe(self.wall, self.look_at_wall(2026, 6, 21, 9, 0))
@@ -1268,10 +1772,14 @@ class ShadowTest(unittest.TestCase):
         )
 
     def test_wall_shadow_is_drawn_from_the_slanted_gnomon_line(self):
-        moment = self.look_at_wall(2026, 12, 21, 14, 0)
-        shadow, line = shadow_shapes(self.wall, moment)
-        thick = next(s for s in face_shapes(self.wall) if isinstance(s, Line) and s.width == 1.2)
-        centre_x, centre_y = face_centre(self.wall)
+        # Under a full-length gnomon the winter shadow reaches the numerals by itself.
+        self.assertEqual(len(shadow_shapes(self.wall, self.look_at_wall(2026, 12, 21, 14, 0))), 1)
+        # Under the shorter one of an enlarged dial it does not.
+        short = replace(self.wall, gnomon_part=0.45)
+        moment = look(short, datetime(2026, 12, 21, 14, 0, tzinfo=timezone.utc))
+        shadow, line = shadow_shapes(short, moment)
+        thick = next(s for s in face_shapes(short) if isinstance(s, Line) and s.width == 1.2)
+        centre_x, centre_y = face_centre(short)
         self.assertEqual(shadow.points[0], (centre_x, centre_y))
         self.assertAlmostEqual(shadow.points[1][0], thick.x2)
         self.assertAlmostEqual(shadow.points[1][1], thick.y2)
@@ -1885,6 +2393,38 @@ class CommandLineTest(unittest.TestCase):
             (drawing,) = pdf_pages((Path(folder) / "dial-shadow.PDF").read_bytes())
             self.assertIn("0.769 g\n", drawing)
 
+    def test_sheets_enlarges_the_dial_in_a_pdf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "wall.pdf"
+            wall = ["38.72N", "9.14W", "--utc-offset", "0", "--name", "Lisbon", "--wall", "225"]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(wall + ["--sheets", "6", "-o", str(path)])
+            text = " ".join(out.getvalue().split())
+            self.assertIn("On 6 sheets (3 across, 2 down): a dial 51 cm wide", text)
+            self.assertIn(f"Wrote {path} (9 A4 pages: notes, the dial in 6 pieces, and the gnomon).", text)
+            drawings = pdf_pages(path.read_bytes())
+            self.assertEqual(len(drawings), 9)
+            self.assertIn("(Lisbon: sheet B3) Tj", drawings[6])
+            # The picture of a moment is of the dial with the gnomon it gets at that size.
+            for sheets, reads in (("6", "14:02"), ("12", "14:02")):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    main(wall + ["--sheets", sheets, "-o", str(path), "--at", "21 December 2026 14:00"])
+                self.assertIn(f"The shadow's edge reads {reads}, 2 min ahead of your watch.", out.getvalue())
+            self.assertEqual(len(pdf_pages(path.read_bytes())), 9)
+            for arguments, message in [
+                (["--sheets", "6", "-o", str(Path(folder) / "wall.svg")], "is written as a PDF"),
+                (["--sheets", "1", "-o", str(path)], "--sheets needs a number of sheets from 2 to 30"),
+                (["--sheets", "31", "-o", str(path)], "--sheets needs a number of sheets from 2 to 30"),
+                (["--sheets", "six", "-o", str(path)], "invalid int value"),
+            ]:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                    main(wall + arguments)
+                self.assertIn(message, err.getvalue())
+            self.assertEqual(sorted(f.name for f in Path(folder).iterdir()), ["wall-shadow.pdf", "wall.pdf"])
+
     def test_output_must_be_a_pdf_or_an_svg_that_can_be_written(self):
         with tempfile.TemporaryDirectory() as folder:
             for name, title, message in [
@@ -1936,6 +2476,25 @@ class CommandLineTest(unittest.TestCase):
             texts = [t.text for t in ET.parse(path).getroot().iter("{http://www.w3.org/2000/svg}text")]
             self.assertIn("Wall facing 225° (south-west)", texts)
             self.assertIn("up", texts)
+            # The steps and the gnomon each have a file beside the dial's.
+            self.assertIn(
+                "the gnomon to cut out is in dial-gnomon.svg and dial-gnomon-2.svg",
+                " ".join(out.getvalue().split()),
+            )
+            names = ["dial-gnomon-2.svg", "dial-gnomon.svg", "dial.svg"]
+            self.assertEqual(sorted(f.name for f in Path(folder).iterdir()), names)
+            svg = "{http://www.w3.org/2000/svg}"
+            for name, words in (("dial-gnomon.svg", "Prop: holds the gnomon square while the glue sets"),
+                                ("dial-gnomon-2.svg", "Gnomon: 33.5° at the dot")):
+                self.assertIn(words, [t.text for t in ET.parse(Path(folder) / name).getroot().iter(f"{svg}text")])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(["38.72N", "9.14W", "--utc-offset", "0", "--wall", "SW", "-o", str(path.with_suffix(".pdf"))])
+            self.assertIn(
+                f"Wrote {path.with_suffix('.pdf')} (three A4 pages to print: the dial, then the gnomon to cut out).",
+                " ".join(out.getvalue().split()),
+            )
+            self.assertEqual(len(pdf_pages(path.with_suffix(".pdf").read_bytes())), 3)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 main(["38.72N", "9.14W", "--utc-offset", "0", "--wall", "225", "-o", str(path)]

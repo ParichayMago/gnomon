@@ -41,6 +41,10 @@ class Dial:
     # Compass bearing a wall dial faces, in degrees clockwise from true north;
     # None for a dial on a level plate.
     wall: float | None = None
+    # How much of its full size, beside the face, the gnomon is. Less than 1 on a
+    # dial enlarged over several sheets whose gnomon, as much enlarged, could not
+    # be cut from one. The dial reads the same; its shadows are that much shorter.
+    gnomon_part: float = 1.0
 
     def on_plate(self, direction: tuple[float, float, float]) -> tuple[float, float, float]:
         """How far a direction runs to the right on the face as drawn, toward its top
@@ -140,6 +144,28 @@ def wall_can_be_lit(dial: Dial, hour_angle: float) -> bool:
         if min(sun[2], dial.on_plate(sun)[2]) > 1e-9:
             return True
     return False
+
+
+def shortest_shadow(dial: Dial, hour_angle: float) -> float | None:
+    """How far from the dial centre the shadow of the gnomon's top ends with the sun
+    at `hour_angle`, on the day of the year it is shortest there, as a multiple of
+    the length of the gnomon's base. None if no sun at that hour angle lights the plate.
+
+    On a wall that faces the midday sun that day is in midwinter, when the low
+    sun meets the wall most squarely.
+    """
+    line = math.radians(dial.gnomon_line)
+    rise = math.tan(math.radians(dial.gnomon_angle))
+    shortest = None
+    steps = 60  # through the year's declinations, as for `wall_can_be_lit`
+    for step in range(-steps, steps + 1):
+        sun = sun_vector(dial.latitude, OBLIQUITY * step / steps, hour_angle)
+        right, top, out = dial.on_plate(sun)
+        if min(sun[2], out) > 1e-9:
+            # The top stands over the far end of the base, as high as the gnomon rises there.
+            reach = math.hypot(math.sin(line) - rise * right / out, math.cos(line) - rise * top / out)
+            shortest = reach if shortest is None else min(shortest, reach)
+    return shortest
 
 
 def wall_limit(latitude: float, gnomon_angle: float) -> float:

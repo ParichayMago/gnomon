@@ -90,7 +90,7 @@ The second page says all this again beside the pieces.
 
 To get SVG files instead, give `-o` a name ending `.svg`: the dial goes in
 that file and the gnomon's page in a second one beside it, with `-gnomon`
-added to the name. Print the PDF if you can: a browser that prints an SVG may
+added to the name (a wall dial's two pages in `-gnomon` and `-gnomon-2`). Print the PDF if you can: a browser that prints an SVG may
 add margins and a scale of its own.
 
 ## Aiming it
@@ -127,8 +127,14 @@ way. What differs:
   the most room. For a wall that faces south-west it is near the top left, and
   the afternoon hours fan out across the sheet.
 - The half and quarter hours are whole lines too, starting further from the
-  centre than the hour lines. A winter shadow ends well short of the numbers:
-  read its edge where it ends, and follow the lines beside it out to the frame.
+  centre than the hour lines, so that a shadow which ends short of the numbers
+  can be read where it ends.
+- The gnomon is longer than a flat dial's and has a sheet to itself, so the
+  PDF has three pages: the dial, the steps with the prop, and the gnomon.
+  Winter shadows are the short ones on a wall, and the gnomon is made long
+  enough for the shortest of the year to reach the numbers along every line,
+  if the face has room for one so long. In Lisbon, on a wall that faces
+  south-west, it is 13 cm long and stands 8 cm out. Print it on thin card.
 - The arrow points straight up, not north. Hang the dial flat on the wall with
   the arrow at the top and a plumb line (a thread with a weight on it) lying
   along one side of the frame.
@@ -140,6 +146,64 @@ way. What differs:
   and throws long shadows on it; the low winter sun meets it squarely and
   throws short ones.
 - There are lines only for the hours when the sun can be in front of the wall.
+
+### A dial to read from across the room
+
+On one sheet the dial is about 17 cm wide and its numbers 4 mm tall, which is
+for reading at arm's length. Add `--sheets` with a number of sheets and the
+face is enlarged to the biggest those sheets of A4 make, printed in pieces to
+trim and glue together:
+
+```
+python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon --wall 225 --sheets 6 -o lisbon-wall.pdf
+```
+
+For a wall dial:
+
+| `--sheets` | across by down | dial | numbers |
+|------------|----------------|-------|---------|
+| 2          | 2 by 1         | 26 cm | 6 mm    |
+| 4          | 2 by 2         | 35 cm | 9 mm    |
+| 6          | 3 by 2         | 51 cm | 13 mm   |
+| 12         | 4 by 3         | 69 cm | 17 mm   |
+| 20         | 5 by 4         | 86 cm | 21 mm   |
+
+Those are the numbers worth asking for: with one in between, gnomon uses the
+sheets that make a difference and says so. Everything on the face grows
+together, lines as well as numbers. Good eyesight can just make out numbers
+4 or 5 mm tall from three metres, and three or four times that is comfortable:
+from a chair three metres away 13 mm will do and 17 mm is easy.
+
+The PDF then has:
+
+- First, a sheet to keep: the steps for joining the pieces, a plan of them,
+  and the notes and table of minutes at their usual size.
+- The face, a sheet for each piece, named by row and place (`A1`, `A2`, ...
+  along the top row). Each shows again the last 5 mm of the sheet before it
+  and of the sheet above. Cut off its margin on those sides, along the printed
+  lines, and glue it over them with the cut edge on the short marks in their
+  margins: left to right along each row, then each row over the one above.
+- Last, a sheet of steps for the gnomon with its prop, and the gnomon on a
+  sheet to itself. Print that one on thin card: paper is too limp at this
+  size.
+
+The gnomon is still folded from one sheet, so it cannot grow as the face
+does, and gnomon says what part of its full length it is. A flat dial's is
+whole on six sheets, or within a tenth of it. A wall dial's is long to begin
+with and stands out from the wall, so it is kept modest: on six sheets in
+Lisbon it is 16 cm long and stands 11 cm out, 43% of the length that dial has
+room for. The dial reads the same with it, because the angles are the same,
+but the shadow is that much shorter and in winter ends well short of the
+frame. So on a wall dial the hours are numbered a second time along their
+lines, each just beyond where the shortest shadow of the year ends on it.
+Those numbers show the time of the frame's inner band, which is winter time.
+In midwinter the shadow ends beside its number; later in the year it lies
+across the numbers on its way to the frame.
+
+`--at` draws the shadow of the gnomon you will have if you give it the same
+`--sheets`.
+
+It works for a flat dial too, and is written as a PDF only.
 
 ### Finding which way the wall faces
 

@@ -16,12 +16,14 @@ from zoneinfo import ZoneInfo
 from .aim import aim_report
 from .dial import Dial, make_dial
 from .pdf import to_pdf
+from .poster import MAX_SHEETS, MIN_SHEETS, Poster, describe_poster, plan, poster_pages, with_gnomon
 from .shadow import Moment, describe, look, picture, shadow_shapes
 from .sheet import (
     PAGE_HEIGHT,
     face_box,
     face_shapes,
     format_site,
+    gnomon_apart,
     minutes_to_add,
     reading_note,
     ring_shifts,
@@ -194,11 +196,14 @@ def report(
     output: Path,
     columns: int,
     lines: int,
+    poster: Poster | None = None,
+    sheets: int = 0,
 ) -> list[str]:
     """Lines to print: the dial picture, its hour-line angles and a summary.
 
     Together they fit a terminal of `columns` by `lines`, with a line to spare
     for the shell prompt, so the whole dial is on screen when the command ends.
+    With `poster`, the dial is enlarged that way, `sheets` having been asked for.
     """
     site = format_site(dial)
     if dial.wall is None:
@@ -217,12 +222,17 @@ def report(
         *([WALL_NOTE] if dial.wall is not None else []),
         reading_note(dial),
         gnomon,
+        *(describe_poster(dial, poster, sheets) if poster else []),
         correction_note(dial, date.today()),
     ]
-    if is_pdf(output):
-        what = "two A4 pages to print: the dial, then the gnomon to cut out"
+    if poster:
+        what = f"{poster.sheets + 3} A4 pages: notes, the dial in {poster.sheets} pieces, and the gnomon"
+    elif is_pdf(output):
+        pages = "three" if gnomon_apart(dial) else "two"
+        what = f"{pages} A4 pages to print: the dial, then the gnomon to cut out"
     else:
-        what = f"the dial, on A4; the gnomon to cut out is in {gnomon_file(output).name}"
+        files = " and ".join(file.name for file in gnomon_files(dial, output))
+        what = f"the dial, on A4; the gnomon to cut out is in {files}"
     summary, rows = under_picture(notes, output, what, columns)
     room = max(lines - 1 - rows, PICTURE_MIN_ROWS)
 
@@ -270,9 +280,12 @@ def is_pdf(output: Path) -> bool:
     return output.suffix.lower() == ".pdf"
 
 
-def gnomon_file(output: Path) -> Path:
-    """Where the gnomon's sheet goes when the dial's is an SVG, which holds one page."""
-    return output.with_name(f"{output.stem}-gnomon{output.suffix}")
+def gnomon_files(dial: Dial, output: Path) -> list[Path]:
+    """Where the gnomon's sheets go when the dial's is an SVG, which holds one page."""
+    first = output.with_name(f"{output.stem}-gnomon{output.suffix}")
+    if not gnomon_apart(dial):
+        return [first]
+    return [first, output.with_name(f"{output.stem}-gnomon-2{output.suffix}")]
 
 
 def write(path: Path, content: str | bytes) -> None:
@@ -352,20 +365,30 @@ def main(argv: list[str] | None = None) -> None:
         "the shadow should lie on at each, to turn a flat dial the right way or "
         "to check a wall dial; needs --tz",
     )
+    parser.add_argument(
+        "--sheets",
+        type=int,
+        metavar="N",
+        help="enlarge the dial, to be read from across a room: the biggest that N "
+        "sheets of A4 make when their margins are trimmed and they are glued "
+        "together, e.g. 6 for one about 50 cm wide; it is written as a PDF",
+    )
     parser.add_argument("--name", help="title for the sheet, e.g. the place name")
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
         default=Path("sundial.pdf"),
-        help="file to write (default: %(default)s): a PDF of both pages, or with a "
-        "name ending .svg an SVG of the dial, with the gnomon in a second one "
+        help="file to write (default: %(default)s): a PDF of every page, or with a "
+        "name ending .svg an SVG of the dial, with the gnomon's pages in others "
         "beside it; --at leaves it alone and writes its picture beside it, with "
         "-shadow added to the name",
     )
     args = parser.parse_args(argv)
     if args.output.suffix.lower() not in (".pdf", ".svg"):
         parser.error(f"-o needs a name ending .pdf or .svg, not {args.output.name!r}")
+    if args.sheets is not None and not MIN_SHEETS <= args.sheets <= MAX_SHEETS:
+        parser.error(f"--sheets needs a number of sheets from {MIN_SHEETS} to {MAX_SHEETS}")
 
     if hasattr(sys.stdout, "reconfigure"):
         # The preview uses braille characters and the notes degree signs, which
@@ -409,13 +432,20 @@ def main(argv: list[str] | None = None) -> None:
         print("\n".join(aim_report(dial, zone, datetime.now(zone))))
         return
 
-    output, moment = args.output, None
+    output, moment, poster = args.output, None, None
+    if args.sheets:
+        poster = plan(dial, args.sheets)
+        dial = with_gnomon(dial, poster)
+        if not watch and not is_pdf(output):
+            parser.error("a dial on several sheets is written as a PDF: give -o a name ending .pdf")
     if watch:
         moment = look(dial, watch)
         # Never over the sheet itself: a printed shadow would spoil the dial.
         output = output.with_name(f"{output.stem}-shadow{output.suffix}")
         shapes, height = picture(dial, moment, args.name)
         pages = [shapes]
+    elif poster:
+        pages, height = poster_pages(dial, args.name, poster), PAGE_HEIGHT
     else:
         pages, height = sheet_pages(dial, args.name), PAGE_HEIGHT
     if is_pdf(output):
@@ -424,7 +454,7 @@ def main(argv: list[str] | None = None) -> None:
         except ValueError as error:
             parser.error(str(error))
     else:
-        names = [output, gnomon_file(output)]
+        names = [output, *gnomon_files(dial, output)]
         files = {name: to_svg(shapes, height) for name, shapes in zip(names, pages)}
     for path, content in files.items():
         write(path, content)
@@ -432,7 +462,7 @@ def main(argv: list[str] | None = None) -> None:
     if moment:
         lines = moment_report(dial, args.name, moment, output, size.columns, size.lines)
     else:
-        lines = report(dial, args.name, output, size.columns, size.lines)
+        lines = report(dial, args.name, output, size.columns, size.lines, poster, args.sheets or 0)
     print("\n".join(lines))
 
 

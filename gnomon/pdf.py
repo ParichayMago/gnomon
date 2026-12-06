@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import unicodedata
 
-from .sheet import PAGE_HEIGHT, PAGE_WIDTH, Circle, Line, Polygon, Text
+from .sheet import PAGE_HEIGHT, PAGE_WIDTH, Circle, Line, Polygon, Text, Window
 
 POINTS_PER_MM = 72 / 25.4
 ARC = 0.5522847498  # how far a curve's handles reach, as a part of the radius, to draw a quarter circle
@@ -107,6 +107,12 @@ def _page(shapes: list, height: float) -> str:
         f"{scale} 0 0 -{scale} 0 {_number(height * POINTS_PER_MM)} cm",
         "1 J 1 j",
     ]
+    return "\n".join(out + _draw(shapes)) + "\n"
+
+
+def _draw(shapes: list) -> list[str]:
+    """The instructions that draw some shapes."""
+    out: list[str] = []
     pen = None
     for s in shapes:
         if isinstance(s, Line) or (isinstance(s, Circle) and not s.filled):
@@ -144,7 +150,18 @@ def _page(shapes: list, height: float) -> str:
                 f"0 g BT /{'F2' if s.bold else 'F1'} {_number(s.size)} Tf "
                 f"1 0 0 -1 {_points((left, s.y + 0.35 * s.size))} Tm {_string(s.text)} Tj ET"
             )
-    return "\n".join(out) + "\n"
+        elif isinstance(s, Window):
+            # Between q and Q: nothing shows outside the rectangle, and positions are
+            # those of the enlarged drawing. Q puts the pen back as it was.
+            enlarge = _number(s.scale, 6)
+            out += [
+                "q",
+                f"{_points((s.left, s.top), (s.right - s.left, s.bottom - s.top))} re W n",
+                f"{enlarge} 0 0 {enlarge} {_points(s.on_page(0, 0))} cm",
+                *_draw(list(s.shapes)),
+                "Q",
+            ]
+    return out
 
 
 def to_pdf(pages: list, height: float = PAGE_HEIGHT, title: str = "Sundial") -> bytes:

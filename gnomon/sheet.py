@@ -10,12 +10,12 @@ from __future__ import annotations
 import calendar
 import math
 import textwrap
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from functools import lru_cache
 from xml.sax.saxutils import escape
 
-from .dial import Dial, compass_point, equation_of_time
+from .dial import Dial, compass_point, equation_of_time, shortest_shadow
 
 PAGE_WIDTH, PAGE_HEIGHT = 210, 297
 
@@ -32,13 +32,25 @@ FRAME = (CX - R_OUTER, 33, CX + R_OUTER, CY + R_OUTER + 1)
 FRAME_MARGIN = 10  # the centre of a wall dial stays this far inside the numerals
 MIN_LINE = 30  # and so far from them that no hour line is shorter than this
 LINE_GAP = 1.5  # a wall dial's half and quarter hour lines start where they are this far apart
+# Where a gnomon is too short for its shadow to reach the numerals, the hours are
+# numbered again along their lines, where the shortest shadow of the year ends,
+# if that is at least this far short of the numerals.
+MIN_HOP = 15
 
+# A flat dial's gnomon is cut from the sheet of steps, where it has this much room.
 GNOMON_MAX_BASE = 55
 GNOMON_MAX_HEIGHT = 64
+# A wall dial's has a sheet to itself: below the title, above its label, inside the margins.
+GNOMON_TOP = 30
+GNOMON_BOTTOM = PAGE_HEIGHT - 18
+GNOMON_WIDTH = PAGE_WIDTH - 24
+GNOMON_CLEAR = 3  # how far short of the numerals the longest gnomon stops
 # The gnomon stands on two feet, one folded out to each side. They are glued onto the
 # face, so they are kept narrow: wider, and they would hide the hour lines nearest noon.
 FOOT = 5
 PROP_WIDTH, PROP_HEIGHT = 50, 25  # the piece that holds the gnomon square while its glue sets
+PROP_MAX = 1.8  # times that size is the most there is room for
+PAPER_GNOMON = 80  # a gnomon longer than this is too limp in paper
 MARGIN = 18  # left edge of what is on a sheet
 
 CHECK = 50  # side of the square that shows whether a sheet was printed true
@@ -104,6 +116,31 @@ class Text:
     anchor: str = "middle"  # or "start"
     bold: bool = False
     yields: bool = False  # in the terminal preview, makes room rather than touch other text
+
+
+@dataclass(frozen=True)
+class Window:
+    """Part of a drawing, enlarged, seen through a rectangle of the page.
+
+    The shapes are drawn `scale` times their size, lines and letters too, with
+    their point `corner` at the top left corner of the rectangle, and only what
+    falls inside the rectangle shows. Only a PDF can hold one.
+    """
+
+    left: float
+    top: float
+    right: float
+    bottom: float
+    scale: float
+    corner: tuple[float, float]
+    shapes: tuple
+
+    def on_page(self, x: float, y: float) -> tuple[float, float]:
+        """Where a point of the drawing comes on the page, shown or not."""
+        return (
+            self.left + (x - self.corner[0]) * self.scale,
+            self.top + (y - self.corner[1]) * self.scale,
+        )
 
 
 def format_place(dial: Dial) -> str:
@@ -186,11 +223,83 @@ def minutes_to_add(dial: Dial, day: date) -> int:
     return round(-sum(fast) / len(fast))
 
 
-def gnomon_size(dial: Dial) -> tuple[float, float]:
-    """Base length and height of the gnomon triangle, sized to fit the sheet."""
+def small_gnomon_base(dial: Dial) -> float:
+    """Base length of a gnomon that fits beside the steps for making it."""
     slope = math.tan(math.radians(dial.gnomon_angle))
-    base = min(GNOMON_MAX_BASE, GNOMON_MAX_HEIGHT / slope)
-    return base, base * slope
+    return min(GNOMON_MAX_BASE, GNOMON_MAX_HEIGHT / slope)
+
+
+def gnomon_size(dial: Dial) -> tuple[float, float]:
+    """Base length and height of the gnomon triangle, for a dial on one sheet.
+
+    A flat dial's is sized to fit the sheet of steps. A wall dial's shadows
+    are short in winter and its numerals far from its centre, so its gnomon is
+    as long as the face has room for, or as one sheet can hold.
+    """
+    if dial.wall is None:
+        base = small_gnomon_base(dial)
+    else:
+        base = _wall_gnomon_base(replace(dial, gnomon_part=1.0))
+    base *= dial.gnomon_part
+    return base, base * math.tan(math.radians(dial.gnomon_angle))
+
+
+def _gnomon_corners(angle: float, base: float, foot: float) -> list[tuple[float, float]]:
+    """The corners of a gnomon as cut out, both halves, in mm from the dot with
+    the fold running to the right: one rising `angle` degrees, on feet `foot` wide."""
+    along, away = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    corner = (base * along, base * away)
+    half = [
+        (base / along, 0),
+        corner,
+        (corner[0] - foot * away, corner[1] + foot * along),
+        (-foot * away, foot * along),
+    ]
+    return half + [(x, -y) for x, y in half]
+
+
+@lru_cache(maxsize=64)
+def sheet_gnomon(angle: float, foot: float) -> tuple[float, int]:
+    """Base length of the longest gnomon that can be cut in one piece from a sheet
+    of its own, and how many degrees it is turned on the sheet to be so."""
+    best = (0.0, 0)
+    # Turned half way round it takes the same room, so half a turn covers every way.
+    for turn in range(180):
+        right, down = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+        fits, too_long = 0.0, 2.0 * PAGE_HEIGHT
+        for _ in range(24):
+            base = (fits + too_long) / 2
+            corners = _gnomon_corners(angle, base, foot)
+            across = [x * right - y * down for x, y in corners]
+            along = [x * down + y * right for x, y in corners]
+            if (
+                max(across) - min(across) <= GNOMON_WIDTH
+                and max(along) - min(along) <= GNOMON_BOTTOM - GNOMON_TOP
+            ):
+                fits = base
+            else:
+                too_long = base
+        best = max(best, (fits, turn))
+    return best
+
+
+@lru_cache(maxsize=8)
+def _wall_gnomon_base(dial: Dial) -> float:
+    """Base length of the gnomon of a wall dial on one sheet.
+
+    It is long enough for its shadow to reach the numerals along every line on
+    every day of the year, if the face has room for one so long and one sheet
+    can hold it. Longer would only stand further out from the wall.
+    """
+    inset = RING * len(ring_shifts(dial))
+    centre = _wall_centre(dial)
+    reaches = [
+        (_to_frame(centre, mark.angle, inset), shortest_shadow(dial, dial.hour_angle(mark.time)))
+        for mark in dial.marks
+    ]
+    enough = max(reach / shortest for reach, shortest in reaches if shortest)
+    room = _to_frame(centre, dial.gnomon_line, inset) - GNOMON_CLEAR
+    return min(max(enough, small_gnomon_base(dial)), room, sheet_gnomon(dial.gnomon_angle, FOOT)[0])
 
 
 def _polar(r: float, angle: float) -> tuple[float, float]:
@@ -240,6 +349,13 @@ def face_box(dial: Dial) -> tuple[float, float, float, float]:
     lowest = max(numeral.y for numeral in _numerals(dial))
     bottom = max(lowest, CY) + RING / 2 + 2  # down to the edge of that numeral's ring
     return CX - R_OUTER - 2, CY - R_OUTER - ARROW - 2, CX + R_OUTER + 2, bottom
+
+
+def face_bounds(dial: Dial) -> tuple[float, float, float, float]:
+    """Region of the page the whole dial face takes up: left, top, right, bottom."""
+    if dial.wall is not None:
+        return face_box(dial)
+    return CX - R_OUTER - 2, CY - R_OUTER - ARROW - 2, CX + R_OUTER + 2, CY + R_OUTER + 2
 
 
 def face_shapes(dial: Dial) -> list:
@@ -344,7 +460,9 @@ def _wall_centre(dial: Dial) -> tuple[float, float]:
     """
     left, top, right, bottom = FRAME
     inset = RING * len(ring_shifts(dial))
-    base, _ = gnomon_size(dial)
+    # The gnomon is then as long as the place chosen has room for. This much is
+    # sure to be kept for it.
+    base = small_gnomon_base(dial)
     headings = [_heading(mark.angle) for mark in dial.marks]
     gnomon = _heading(dial.gnomon_line)
     middle = ((left + right) / 2, (top + bottom) / 2)
@@ -355,7 +473,7 @@ def _wall_centre(dial: Dial) -> tuple[float, float]:
     for x in (middle[0] + rooms[0] * i / counts[0] for i in range(-counts[0], counts[0] + 1)):
         for y in (middle[1] + rooms[1] * j / counts[1] for j in range(-counts[1], counts[1] + 1)):
             # The gnomon must stand inside the numerals, and no line be a stub.
-            if _reach(x, y, *gnomon, inset) < base + 3:
+            if _reach(x, y, *gnomon, inset) < base + GNOMON_CLEAR:
                 continue
             if any(_reach(x, y, *heading, inset) < MIN_LINE for heading in headings):
                 continue
@@ -411,6 +529,103 @@ def _wall_numerals(dial: Dial) -> list[Text]:
     ]
 
 
+def line_numerals(dial: Dial) -> list[Text]:
+    """The hours numbered again along their lines, on a wall dial whose gnomon is
+    shorter than the face has room for: each just beyond where the shadow of
+    the gnomon's top ends on the day of the year it is shortest on that line.
+
+    They show the time the innermost band of numerals shows.
+    """
+    if dial.wall is None or dial.gnomon_part >= 1:
+        return []
+    centre = _wall_centre(dial)
+    base, _ = gnomon_size(dial)
+    shift = ring_shifts(dial)[0]
+    tips = []
+    for mark in dial.marks:
+        shortest = shortest_shadow(dial, dial.hour_angle(mark.time))
+        if (mark.time + shift) % 1 == 0 and shortest is not None:
+            tips.append((int(mark.time + shift) % 24, mark.angle, base * shortest))
+
+    def placed(size: float) -> list[Text]:
+        room = _numeral_room(size)
+        numerals = []
+        for hour, angle, tip in tips:
+            out = tip + 1 + room
+            short = out + room + MIN_HOP <= line_reach(dial, angle)
+            # Not under the gnomon or its feet, which lie either side of its line.
+            away = math.radians(angle - dial.gnomon_line)
+            along, beside = out * math.cos(away), abs(out * math.sin(away))
+            clear = along > base + room + 1 or beside > FOOT + room + 1
+            if short and clear:
+                numerals.append(Text(*_from(centre, out, angle), str(hour), size, yields=True))
+        return numerals
+
+    # Numerals for hours that follow one another shrink until they keep apart, as
+    # those round the frame do.
+    size = NUMERAL_SIZE
+    while True:
+        numerals = placed(size)
+        gaps = [
+            math.dist((a.x, a.y), (b.x, b.y))
+            for a, b in zip(numerals, numerals[1:])
+            if (int(b.text) - int(a.text)) % 24 == 1
+        ]
+        fits = min([size] + [round(gap / 1.6, 1) for gap in gaps])
+        if fits >= size:
+            return numerals
+        size = fits
+
+
+def line_numerals_note(dial: Dial) -> str | None:
+    """What to say of the hours numbered along their lines, if any are."""
+    if not line_numerals(dial):
+        return None
+    band = "inner numbers" if len(ring_shifts(dial)) > 1 else "numbers"
+    return (
+        "The gnomon is shorter than a dial this big has room for, so that it can be "
+        "cut from one sheet, and its shadow often ends well short of the frame. So "
+        "the hours are numbered again along their lines, where the shortest shadow "
+        f"of the year ends. Those numbers show the same time as the {band} of the frame."
+    )
+
+
+def _numeral_room(size: float) -> float:
+    """How far from its middle a numeral of two digits keeps the lines of the dial."""
+    return 0.66 * size + 0.8
+
+
+def _broken(line: Line, numerals: list[Text]) -> list[Line]:
+    """A line of the dial left out where it would run through a numeral set on the face."""
+    length = math.dist((line.x1, line.y1), (line.x2, line.y2))
+    across, down = (line.x2 - line.x1) / length, (line.y2 - line.y1) / length
+    kept = [(0.0, length)]
+    for numeral in numerals:
+        room = _numeral_room(numeral.size)
+        # How far along the line it is nearest the numeral, and how near.
+        nearest = (numeral.x - line.x1) * across + (numeral.y - line.y1) * down
+        off = abs((numeral.x - line.x1) * down - (numeral.y - line.y1) * across)
+        if off >= room:
+            continue
+        half = math.sqrt(room**2 - off**2)
+        kept = [
+            piece
+            for start, end in kept
+            for piece in ((start, min(end, nearest - half)), (max(start, nearest + half), end))
+            if piece[1] - piece[0] > 0.5
+        ]
+    return [
+        replace(
+            line,
+            x1=line.x1 + start * across,
+            y1=line.y1 + start * down,
+            x2=line.x1 + end * across,
+            y2=line.y1 + end * down,
+        )
+        for start, end in kept
+    ]
+
+
 def _line_start(dial: Dial, per_hour: int) -> float:
     """How far from the centre of a wall dial the lines for every `per_hour`th part of
     an hour can start without running into one another."""
@@ -436,14 +651,16 @@ def _wall_face_shapes(dial: Dial) -> list:
     # are whole lines too, not ticks at the frame: the shadow is read where it ends.
     starts = {0: R_HUB, 2: _line_start(dial, 2), 1: _line_start(dial, 4), 3: _line_start(dial, 4)}
     shortest = {0: 0, 2: 12, 1: 5, 3: 5}
+    along_lines = line_numerals(dial)
     for mark in dial.marks:
         quarter = round(mark.time * 4) % 4
         reach = _to_frame(centre, mark.angle, rings * RING)
         start = max(R_HUB, min(starts[quarter], reach - shortest[quarter]))
         ends = (*_from(centre, start, mark.angle), *_from(centre, reach, mark.angle))
-        shapes.append(Line(*ends, {0: 0.45, 2: 0.25}.get(quarter, 0.15), fine=quarter != 0))
+        line = Line(*ends, {0: 0.45, 2: 0.25}.get(quarter, 0.15), fine=quarter != 0)
+        shapes += _broken(line, along_lines)
     numerals = _wall_numerals(dial)
-    shapes += numerals
+    shapes += numerals + along_lines
 
     # Name the bands along the top or the foot of the frame, where the numerals leave room.
     if rings > 1:
@@ -467,7 +684,7 @@ def _wall_face_shapes(dial: Dial) -> list:
     end = _from(centre, _to_frame(centre, dial.gnomon_line, rings * RING), dial.gnomon_line)
     shapes += [
         Line(*centre, *foot, 1.2),
-        Line(*foot, *end, 0.2, dashed=True),
+        *_broken(Line(*foot, *end, 0.2, dashed=True), along_lines),
         _arrow(top),
         Text(CX + 5, top - 5, "up", 4, anchor="start"),
     ]
@@ -485,42 +702,46 @@ def gnomon_half(dial: Dial) -> tuple[tuple[float, float], ...]:
     Returns the top of the gnomon, the square corner at the bottom of its
     upright side, and the outer corners of the foot below that corner and
     below the dot, in mm from the dot: along the fold, and away from it.
+    They are for a dial on one sheet; on a larger dial all are as much larger.
     """
-    base, height = gnomon_size(dial)
-    angle = math.radians(dial.gnomon_angle)
-    along, away = math.cos(angle), math.sin(angle)
-    corner = (base * along, base * away)
-    return (
-        (math.hypot(base, height), 0),
-        corner,
-        (corner[0] - FOOT * away, corner[1] + FOOT * along),
-        (-FOOT * away, FOOT * along),
-    )
+    return tuple(_gnomon_corners(dial.gnomon_angle, gnomon_size(dial)[0], FOOT)[:4])
 
 
-def gnomon_shapes(dial: Dial, x: float, y: float) -> list:
+def gnomon_shapes(dial: Dial, x: float, y: float, scale: float = 1, turn: float = 0) -> list:
     """The gnomon to cut out, with the corner that goes on the dial centre at (x, y)
-    and the fold running to the right of it."""
+    and the fold running to the right of it, or turned `turn` degrees clockwise
+    from there.
+
+    With `scale` it is for a dial enlarged that many times.
+    """
+    right, down = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+
+    def place(point: tuple[float, float], side: int = 1) -> tuple[float, float]:
+        along, away = point[0] * scale, point[1] * scale * side
+        return x + along * right - away * down, y + along * down + away * right
+
     top, corner, foot_corner, foot_end = gnomon_half(dial)
-    shapes: list = [Line(x, y, x + top[0], y, 0.2, dashed=True)]
+    shapes: list = [Line(x, y, *place(top), 0.2, dashed=True)]
     for side in (-1, 1):
-        outline = [(x + px, y + side * py) for px, py in (top, corner, foot_corner, foot_end, (0, 0))]
+        outline = [place(point, side) for point in (top, corner, foot_corner, foot_end, (0, 0))]
         shapes += [Line(*start, *end, 0.4) for start, end in zip(outline, outline[1:])]
         shapes.append(Line(x, y, *outline[1], 0.2, dashed=True))
     label = f"Gnomon: {dial.gnomon_angle:.1f}° at the dot"
+    lowest = max(max(s.y1, s.y2) for s in shapes)
+    leftmost = min(min(s.x1, s.x2) for s in shapes)
     shapes += [
-        Circle(x, y, 0.8, filled=True),
-        Text(x + foot_end[0], y + foot_corner[1] + 4.5, label, 3, anchor="start"),
+        Circle(x, y, 0.8 * scale, filled=True),
+        Text(leftmost, lowest + 4.5, label, 3, anchor="start"),
     ]
     return shapes
 
 
-def prop_shapes(dial: Dial, x: float, y: float) -> list:
+def prop_shapes(dial: Dial, x: float, y: float, scale: float = 1) -> list:
     """The piece that holds the gnomon while its glue sets, with its top left corner at (x, y).
 
     Folded to a right angle it stands by itself, both halves square to the dial.
     """
-    right, bottom, fold = x + PROP_WIDTH, y + PROP_HEIGHT, x + PROP_WIDTH / 2
+    right, bottom, fold = x + PROP_WIDTH * scale, y + PROP_HEIGHT * scale, x + PROP_WIDTH * scale / 2
     standing = "upright" if dial.wall is None else "square"
     label = f"Prop: holds the gnomon {standing} while the glue sets"
     return [
@@ -533,12 +754,14 @@ def prop_shapes(dial: Dial, x: float, y: float) -> list:
     ]
 
 
-def check_shapes(x: float, y: float) -> list:
+def check_shapes(x: float, y: float, squares: int = 2) -> list:
     """A square to measure, with its top left corner at (x, y), and what it should measure.
 
     A sheet printed a little small still makes a true dial, because the gnomon
     shrinks with it. One that is stretched does not, and nor do two sheets
-    printed at different sizes.
+    printed at different sizes. `squares` says what the caption is to compare it
+    with: 1 if no other sheet has a square, 2 if the only other sheet has one,
+    3 if one of two others has.
     """
     right, bottom = x + CHECK, y + CHECK
     shapes: list = [
@@ -547,9 +770,9 @@ def check_shapes(x: float, y: float) -> list:
         Line(right, bottom, x, bottom, 0.2),
         Line(x, bottom, x, y, 0.2),
     ]
-    caption = (
-        f"Print check: this square should be as wide as it is tall ({CHECK} mm at "
-        "full size) and the same size on both sheets."
+    caption = f"Print check: this square should be as wide as it is tall ({CHECK} mm at full size)"
+    caption += {1: ".", 2: " and the same size on both sheets."}.get(
+        squares, " and the same size on the two sheets that have one."
     )
     for row, line in enumerate(textwrap.wrap(caption, CHECK_WRAP)):
         shapes.append(Text(x, bottom + 5.5 + 4.4 * row, line, 3.2, anchor="start"))
@@ -578,8 +801,19 @@ def end_view_shapes(x: float, y: float) -> list:
     return shapes
 
 
-def parts_shapes(dial: Dial, name: str | None = None) -> list:
-    """The second sheet: the gnomon and its prop to cut out, and how to put them together."""
+def gnomon_apart(dial: Dial, scale: float = 1) -> bool:
+    """Whether the gnomon has a sheet to itself, being too big to share the sheet of steps."""
+    return dial.wall is not None or scale != 1
+
+
+def parts_shapes(dial: Dial, name: str | None = None, scale: float = 1) -> list:
+    """The sheet of steps for making the gnomon, with its prop to cut out, and the
+    gnomon too unless it has the sheet after this one to itself.
+
+    With `scale`, it is for a dial enlarged that many times.
+    """
+    apart = gnomon_apart(dial, scale)
+    length = gnomon_size(dial)[0] * scale
     site = format_site(dial)
     shapes: list = [Text(TITLE_X, TITLE_Y, "Gnomon", 5, anchor="start", bold=True)]
     under = f"For {name}: {site}" if name else f"For the dial at {site}"
@@ -587,20 +821,32 @@ def parts_shapes(dial: Dial, name: str | None = None) -> list:
         shapes.append(Text(TITLE_X, TITLE_Y + 6.5 + 4.5 * row, line, 3.2, anchor="start"))
 
     # The pieces go down the left of the sheet, each as far down as the last one needs.
-    _, _, foot_corner, foot_end = gnomon_half(dial)
-    y = PARTS_Y + foot_corner[1]
-    shapes += gnomon_shapes(dial, MARGIN - foot_end[0], y)
-    y += foot_corner[1] + 4.5 + 10
-    shapes += prop_shapes(dial, MARGIN, y)
-    y += PROP_HEIGHT + 4.5 + 10
-    shapes += check_shapes(MARGIN, y)
+    y = PARTS_Y
+    if not apart:
+        _, _, foot_corner, foot_end = gnomon_half(dial)
+        y += foot_corner[1]
+        shapes += gnomon_shapes(dial, MARGIN - foot_end[0], y)
+        y += foot_corner[1] + 4.5 + 10
+    # A larger gnomon gets a larger prop, as far as the room beside the steps allows.
+    prop = min(PROP_MAX, max(1, length / GNOMON_MAX_BASE))
+    shapes += prop_shapes(dial, MARGIN, y, prop)
+    # An enlarged dial has its square on the sheet of notes alone.
+    if scale == 1:
+        shapes += check_shapes(MARGIN, y + PROP_HEIGHT * prop + 4.5 + 10, 3 if apart else 2)
 
     on_wall = dial.wall is not None
     steps = [
-        "Cut along the solid lines and fold along the dashed ones. Plain paper will "
-        "do and thin card is better, but nothing thicker: the gnomon has to fold to "
-        "a sharp edge, because that edge casts the shadow you read.",
-        "Cut out the gnomon and the prop.",
+        "Cut along the solid lines and fold along the dashed ones. "
+        + (
+            "Plain paper will do and thin card is better, but nothing thicker"
+            if length <= PAPER_GNOMON
+            else "A gnomon this size wants thin card, not paper, but nothing thicker"
+        )
+        + ": the gnomon has to fold to a sharp edge, because that edge casts the "
+        "shadow you read.",
+        "Cut out the gnomon, which has the next sheet to itself, and the prop."
+        if apart
+        else "Cut out the gnomon and the prop.",
         "Fold the gnomon in half along its long dashed line, with the printing on "
         "the outside, and glue the two triangles together. Keep the glue off the "
         "two feet.",
@@ -674,7 +920,37 @@ def table_shapes(dial: Dial, x: float, y: float) -> list:
     return shapes
 
 
-def notes_shapes(dial: Dial, name: str | None) -> list:
+def gnomon_sheet_shapes(dial: Dial, name: str | None = None, scale: float = 1) -> list:
+    """The sheet a gnomon has to itself: the gnomon to cut out, for a dial enlarged
+    `scale` times, turned the way that leaves it most room."""
+    site = format_site(dial)
+    under = f"For {name}: {site}" if name else f"For the dial at {site}"
+    shapes: list = [
+        Text(TITLE_X, TITLE_Y, "Gnomon", 5, anchor="start", bold=True),
+        Text(TITLE_X, TITLE_Y + 6.5, textwrap.shorten(under, PARTS_WRAP, placeholder="..."), 3.2, anchor="start"),
+    ]
+    _, turn = sheet_gnomon(dial.gnomon_angle, FOOT * scale)
+    lines = [s for s in gnomon_shapes(dial, 0, 0, scale, turn) if isinstance(s, Line)]
+    left = min(min(s.x1, s.x2) for s in lines)
+    right = max(max(s.x1, s.x2) for s in lines)
+    top = min(min(s.y1, s.y2) for s in lines)
+    # In the middle of the sheet, below the title.
+    return shapes + gnomon_shapes(dial, PAGE_WIDTH / 2 - (left + right) / 2, GNOMON_TOP - top, scale, turn)
+
+
+def gnomon_pages(dial: Dial, name: str | None = None, scale: float = 1) -> list[list]:
+    """The sheets for making the gnomon of a dial enlarged `scale` times."""
+    pages = [parts_shapes(dial, name, scale)]
+    if gnomon_apart(dial, scale):
+        pages.append(gnomon_sheet_shapes(dial, name, scale))
+    return pages
+
+
+def notes_shapes(dial: Dial, name: str | None, enlarged: bool = False) -> list:
+    """The title and the notes for reading the dial, with the table of minutes.
+
+    With `enlarged` they are for a dial on several sheets, and have one to themselves.
+    """
     on_wall = dial.wall is not None
     title = name or ("Wall sundial" if on_wall else "Horizontal sundial")
     # Bold capitals and lower case average about 0.6 em; a long title shrinks to stay clear.
@@ -702,8 +978,12 @@ def notes_shapes(dial: Dial, name: str | None) -> list:
     paragraphs = [
         reading_note(dial),
         setting,
-        "The gnomon is on the second sheet, with how to make it. It "
-        f"stands {standing} on the thick line, its dot on the centre.",
+        (
+            "The gnomon is on the last two sheets. It "
+            if gnomon_apart(dial, 2 if enlarged else 1)
+            else "The gnomon is on the second sheet, with how to make it. It "
+        )
+        + f"stands {standing} on the thick line, its dot on the centre.",
         "Minutes to add to the reading, by month and day:",
     ]
     for paragraph in paragraphs:
@@ -716,12 +996,13 @@ def notes_shapes(dial: Dial, name: str | None) -> list:
 
 def sheet_shapes(dial: Dial, name: str | None = None) -> list:
     """The first sheet: the dial face, the notes for reading it and the table of minutes."""
-    return face_shapes(dial) + check_shapes(MARGIN, CHECK_Y) + notes_shapes(dial, name)
+    squares = 3 if gnomon_apart(dial) else 2
+    return face_shapes(dial) + check_shapes(MARGIN, CHECK_Y, squares) + notes_shapes(dial, name)
 
 
 def sheet_pages(dial: Dial, name: str | None = None) -> list[list]:
     """Everything to print: the dial's sheet, then the gnomon's."""
-    return [sheet_shapes(dial, name), parts_shapes(dial, name)]
+    return [sheet_shapes(dial, name)] + gnomon_pages(dial, name)
 
 
 def to_svg(shapes: list, height: float = PAGE_HEIGHT) -> str:
