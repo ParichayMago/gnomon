@@ -1,15 +1,16 @@
 # gnomon
 
 Lays out a paper sundial for a place on Earth, to lie flat (a horizontal dial)
-or to hang on a wall. It shows the dial in the terminal and writes an A4 SVG
-sheet with the dial face, a gnomon to cut out, and the adjustments needed to
-turn a reading into clock time. It can also show where the shadow will fall at
-a moment you name, to check the dial before you make it.
+or to hang on a wall. It shows the dial in the terminal and writes a PDF to
+print on A4: one page with the dial face and the adjustments needed to turn a
+reading into clock time, and one with a gnomon to cut out, fold and stand on
+it. It can also show where the shadow will fall at a moment you name, to check
+the dial before you make it.
 
 It needs only Python 3.9 or newer; nothing to install.
 
 ```
-python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon -o lisbon.svg
+python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon -o lisbon.pdf
 ```
 
 Latitude and longitude are in degrees, written with a compass letter or as
@@ -38,14 +39,14 @@ To see the dial as it will look at some moment, add `--at` with a date and a
 time on your watch:
 
 ```
-python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon -o lisbon.svg --at 21 June 17:00
+python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon -o lisbon.pdf --at 21 June 17:00
 ```
 
 The terminal shows the dial with the gnomon's shadow lying on it, and below it
 where the sun is, what the edge of the shadow reads on the ring of numbers in
 use, how far that is from your watch, and what the sheet's table of minutes
-makes of it. The same picture is written as `lisbon-shadow.svg`, beside the
-sheet; the sheet itself is left alone.
+makes of it. The same picture is written as `lisbon-shadow.pdf`, beside the
+sheets; the sheets themselves are left alone.
 
 The date is this year's unless a year follows the month (`21 June 2027 17:00`);
 `2027-06-21T17:00` and `5pm` work too. With `--utc-offset` the time is that
@@ -64,12 +65,33 @@ When the sun is down, or behind the wall of a wall dial, it says so.
 
 ## Making it
 
-1. Print the SVG (any browser opens it). Scaling to fit the page is harmless,
-   because the gnomon is on the same sheet and scales with the dial.
-2. Cut out the gnomon, ideally backed with stiff card. Fold its tab and glue it
-   upright on the thick line, with the dotted corner on the centre of the dial.
-3. Set the dial level with the arrow pointing true north (true south in the
+You need scissors and a glue stick.
+
+1. Print both pages of the PDF on A4, each on its own sheet. Plain paper will
+   do and thin card is better, but nothing thicker: the gnomon has to fold to
+   a sharp edge, because that edge casts the shadow you read.
+2. Check the print. Each page has a square that is 50 mm each way at full
+   size. A print that came out a little small is harmless, because the gnomon
+   shrinks with the dial, as long as the square is still as wide as it is tall
+   and the same size on both pages. If it is not, print again at actual size
+   (100%).
+3. Cut out the gnomon and the prop from the second page, along the solid
+   lines. Fold the gnomon in half along its long dashed line, with the
+   printing on the outside, and glue the two triangles together, keeping the
+   glue off the two feet. Fold the feet outward, one to each side.
+4. Glue the feet to the dial with the gnomon standing along the thick line,
+   the corner with the dot on the centre of the dial. Fold the prop to a right
+   angle and stand it on the dial with one half flat against the gnomon: it
+   holds the gnomon upright while the glue sets.
+5. Set the dial level with the arrow pointing true north (true south in the
    southern hemisphere). The easy way needs no compass: see below.
+
+The second page says all this again beside the pieces.
+
+To get SVG files instead, give `-o` a name ending `.svg`: the dial goes in
+that file and the gnomon's page in a second one beside it, with `-gnomon`
+added to the name. Print the PDF if you can: a browser that prints an SVG may
+add margins and a scale of its own.
 
 ## Aiming it
 
@@ -89,14 +111,14 @@ Where a sill loses the sun, a wall may keep it. Add `--wall` with the way the
 wall faces and the sheet is for a dial that hangs flat against that wall:
 
 ```
-python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon --wall 225 -o lisbon-wall.svg
+python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon --wall 225 -o lisbon-wall.pdf
 ```
 
 The way a wall faces is the compass bearing of a line pointing straight out of
 it, in degrees clockwise from true north: 225 for a wall that faces south-west.
 A compass point such as `SW` or `south-west` works too, for a first look.
 
-The sheet is made and read like the flat one, and `--at` checks it in the same
+The dial is made and read like the flat one, and `--at` checks it in the same
 way. What differs:
 
 - The face is a frame, not a circle, with the numbers round its edge. On a
@@ -111,7 +133,8 @@ way. What differs:
   the arrow at the top and a plumb line (a thread with a weight on it) lying
   along one side of the frame.
 - The thick line for the gnomon slants, and the gnomon is glued along it
-  standing straight out from the dial, dot on the centre as before.
+  standing straight out from the dial, dot on the centre as before. Glue it
+  with the dial lying flat on a table.
 - Summer time is the bold outer ring of numbers and winter time the inner one,
   the other way round from the flat dial. A high summer sun rakes down a wall
   and throws long shadows on it; the low winter sun meets it squarely and
@@ -198,7 +221,10 @@ python3 gnomon.pyz 38.72N 9.14W --tz Europe/Lisbon --aim
   facing squarely north or south is ruled out instead.
 - The wall must be upright, and a wall that faces away from the midday sun
   gets only the early and late hours of summer.
-- The sheet is A4 only.
+- The pages are A4 only.
+- The PDF is set in the fonts every viewer and printer has built in, which
+  have the letters of western European languages. For a `--name` with others,
+  gnomon says so; an SVG takes any name.
 
 ## Tests
 

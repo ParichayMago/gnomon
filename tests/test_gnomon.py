@@ -36,6 +36,7 @@ from gnomon.dial import (
     sun_altitude,
     sun_coordinates,
 )
+from gnomon.pdf import text_width, to_pdf
 from gnomon.shadow import (
     describe,
     look,
@@ -47,11 +48,15 @@ from gnomon.shadow import (
 )
 from gnomon.sheet import (
     ARROW,
+    CHECK,
     CX,
     CY,
+    FOOT,
     FRAME,
     MONTHS,
+    NOTES_X,
     R_OUTER,
+    STEPS_X,
     Circle,
     Line,
     Polygon,
@@ -60,11 +65,14 @@ from gnomon.sheet import (
     face_centre,
     face_shapes,
     gnomon_foot,
+    gnomon_shapes,
     gnomon_size,
     line_reach,
     minutes_to_add,
     notes_shapes,
+    parts_shapes,
     reading_note,
+    sheet_pages,
     sheet_shapes,
     table_cells,
     to_svg,
@@ -80,6 +88,36 @@ def angles(dial):
 def turn(angle):
     """An angle brought into -180..180, to compare directions either side of straight down."""
     return (angle + 180) % 360 - 180
+
+
+def pdf_objects(data):
+    """The numbered objects of a PDF, found as a reader finds them: from the end of
+    the file to the table that says where each one starts."""
+    table = int(re.search(rb"startxref\n(\d+)\n%%EOF\n$", data).group(1))
+    head = re.match(rb"xref\n0 (\d+)\n", data[table:])
+    entries = data[table + head.end():]
+    objects = {}
+    for number in range(1, int(head.group(1))):
+        entry = entries[20 * number:20 * number + 20]
+        assert re.fullmatch(rb"\d{10} 00000 n \n", entry), entry
+        found = re.match(rb"(\d+) 0 obj\n(.*?)\nendobj\n", data[int(entry[:10]):], re.S)
+        assert int(found.group(1)) == number
+        objects[number] = found.group(2).decode("ascii")
+    return objects
+
+
+def pdf_pages(data):
+    """The drawing instructions of each page of a PDF, in order."""
+    objects = pdf_objects(data)
+    root = int(re.search(rb"/Root (\d+) 0 R", data).group(1))
+    pages = objects[int(re.search(r"/Pages (\d+) 0 R", objects[root]).group(1))]
+    drawings = []
+    for kid in re.findall(r"(\d+) 0 R", re.search(r"/Kids \[(.*?)\]", pages).group(1)):
+        contents = objects[int(re.search(r"/Contents (\d+) 0 R", objects[int(kid)]).group(1))]
+        found = re.fullmatch(r"<< /Length (\d+) >>\nstream\n(.*)endstream", contents, re.S)
+        assert int(found.group(1)) == len(found.group(2))
+        drawings.append(found.group(2))
+    return drawings
 
 
 def hung_angle(dial, when, wall):
@@ -261,8 +299,85 @@ class SheetTest(unittest.TestCase):
             self.assertAlmostEqual(math.degrees(math.atan2(height, base)), dial.gnomon_angle)
             self.assertLessEqual(base, 55)
             self.assertLessEqual(height, 64 + 1e-9)
-        label = [s.text for s in sheet_shapes(self.wall) if isinstance(s, Text) and "Gnomon" in s.text]
+        label = [s.text for s in parts_shapes(self.wall) if isinstance(s, Text) and "Gnomon:" in s.text]
         self.assertEqual(label, ["Gnomon: 33.5° at the dot"])
+
+    def test_gnomon_is_cut_as_two_mirrored_triangles_with_a_foot_each(self):
+        dials = [make_dial(latitude, 0) for latitude in (15, 38.72, -52, 85)]
+        for dial in dials + [self.wall]:
+            base, height = gnomon_size(dial)
+            lines = [s for s in gnomon_shapes(dial, 30, 100) if isinstance(s, Line)]
+            cuts = [s for s in lines if not s.dashed]
+            folds = [s for s in lines if s.dashed]
+            # The cuts are one outline: every corner is where two of them meet.
+            ends = [(round(x, 6), round(y, 6)) for s in cuts for x, y in ((s.x1, s.y1), (s.x2, s.y2))]
+            self.assertEqual({ends.count(end) for end in ends}, {2})
+            # Three folds leave the dot: the edge that casts the shadow, and a foot either side.
+            self.assertEqual(len(folds), 3)
+            self.assertEqual({(s.x1, s.y1) for s in folds}, {(30, 100)})
+            edge, *feet = sorted(folds, key=lambda s: abs(s.y2 - 100))
+            self.assertAlmostEqual(edge.y2, 100)
+            self.assertAlmostEqual(edge.x2 - 30, math.hypot(base, height))
+            for foot in feet:
+                # Each half has the triangle the shadow is cast from: its base along the
+                # foot's fold, the gnomon's angle at the dot and a square corner.
+                self.assertAlmostEqual(math.dist((30, 100), (foot.x2, foot.y2)), base)
+                self.assertAlmostEqual(math.dist((foot.x2, foot.y2), (edge.x2, edge.y2)), height)
+                rise = math.degrees(math.atan2(abs(foot.y2 - 100), foot.x2 - 30))
+                self.assertAlmostEqual(rise, dial.gnomon_angle)
+            self.assertAlmostEqual(feet[0].x2, feet[1].x2)
+            self.assertAlmostEqual(feet[0].y2 - 100, 100 - feet[1].y2)
+            # The halves are mirror images, so they meet edge to edge when folded.
+            drawn = {(round(s.x1, 6), round(s.y1 - 100, 6), round(s.x2, 6), round(s.y2 - 100, 6)) for s in cuts}
+            self.assertEqual(drawn, {(x1, -y1, x2, -y2) for x1, y1, x2, y2 in drawn})
+            # A foot is a strip beside its fold, as long as the fold, on the side away
+            # from the top of the gnomon.
+            for foot in feet:
+                along = ((foot.x2 - 30) / base, (foot.y2 - 100) / base)
+
+                def beside(x, y):
+                    return (x - 30) * along[1] - (y - 100) * along[0]
+
+                strips = [
+                    s for s in cuts
+                    if math.isclose(abs(beside(s.x1, s.y1)), FOOT)
+                    and math.isclose(beside(s.x1, s.y1), beside(s.x2, s.y2))
+                ]
+                self.assertEqual(len(strips), 1)
+                strip = strips[0]
+                self.assertAlmostEqual(math.dist((strip.x1, strip.y1), (strip.x2, strip.y2)), base)
+                self.assertLess(beside(strip.x1, strip.y1) * beside(edge.x2, edge.y2), 0)
+
+    def test_second_sheet_has_the_pieces_and_says_how_to_put_them_together(self):
+        for dial, standing in ((self.dial, "upright"), (self.wall, "square to the dial")):
+            shapes = parts_shapes(dial, "Lisbon")
+            words = " ".join(s.text for s in shapes if isinstance(s, Text))
+            self.assertIn("Gnomon", [s.text for s in shapes if isinstance(s, Text) and s.bold])
+            self.assertIn("For Lisbon: 38.72° N, 9.14° W", words)
+            self.assertIn("Fold the gnomon in half along its long dashed line", words)
+            self.assertIn("the corner with the dot on the centre of the dial", words)
+            self.assertIn(f"It holds the gnomon {standing} while the glue sets.", words)
+            self.assertEqual("With the dial lying flat" in words, dial.wall is not None)
+            self.assertEqual("wall facing 225° (south-west)" in words, dial.wall is not None)
+            for number in range(1, 6):
+                self.assertIn(f"{number}.", [s.text for s in shapes if isinstance(s, Text)])
+        self.assertIn("For the dial at 38.72° N, 9.14° W", " ".join(
+            s.text for s in parts_shapes(self.dial) if isinstance(s, Text)))
+
+    def test_both_sheets_have_the_same_square_to_check_the_print(self):
+        def squares(shapes):
+            sides = [s for s in shapes if isinstance(s, Line) and s.width == 0.2 and not s.dashed
+                     and math.isclose(math.dist((s.x1, s.y1), (s.x2, s.y2)), CHECK)]
+            caption = [s.text for s in shapes if isinstance(s, Text) and s.text.startswith("Print check")]
+            return sides, caption
+
+        for dial in (self.dial, self.wall, make_dial(85, 0), make_dial(15, 0)):
+            for shapes in sheet_pages(dial, "Lisbon"):
+                sides, caption = squares(shapes)
+                self.assertEqual(len(caption), 1)
+                self.assertEqual(len(sides), 4)
+                self.assertEqual(sum(s.x1 == s.x2 for s in sides), 2)
+                self.assertEqual(sum(s.y1 == s.y2 for s in sides), 2)
 
     def test_table_gives_whole_minutes_for_every_day(self):
         self.assertEqual(minutes_to_add(self.dial, date(2026, 12, 6)), -9)
@@ -347,9 +462,10 @@ class SheetTest(unittest.TestCase):
         dials = [self.dial, make_dial(85, 0), make_dial(-15, 151.21, 10), make_dial(69.65, 18.96, 1, 1)]
         dials += [self.wall, make_dial(38.72, -9.14, 0, 1, wall=0)]
         dials += [make_dial(-33.87, 151.21, 10, 1, wall=337.5)]
+        dials += [make_dial(15, 0), make_dial(49.3, 0), make_dial(2, 0, wall=150)]
         for dial in dials:
             for name in (None, "Lisbon", long_name):
-                for s in sheet_shapes(dial, name):
+                for s in sum(sheet_pages(dial, name), []):
                     if isinstance(s, Line):
                         points = [(s.x1, s.y1), (s.x2, s.y2)]
                     elif isinstance(s, Text):
@@ -361,6 +477,29 @@ class SheetTest(unittest.TestCase):
                         continue
                     for x, y in points:
                         self.assertTrue(10 <= x <= 200 and 10 <= y <= 290, (dial.latitude, name, s))
+
+    def test_text_as_the_pdf_sets_it_keeps_to_its_column(self):
+        def right(s):
+            return s.x + text_width(s.text, s.size, s.bold) * (0.5 if s.anchor == "middle" else 1)
+
+        long_name = "Lisbon, on the windowsill of the room that faces the river and the bridge"
+        dials = [self.dial, self.wall, make_dial(85, 0), make_dial(15, 0), make_dial(49.3, 0)]
+        for dial in dials:
+            for name in (None, long_name):
+                dial_sheet, gnomon_sheet = sheet_pages(dial, name)
+                for s in dial_sheet + gnomon_sheet:
+                    if isinstance(s, Text):
+                        self.assertLess(right(s), 200, (dial.latitude, s))
+                # Beside the notes, the caption of the check square stops short of them.
+                for s in dial_sheet:
+                    if isinstance(s, Text) and s.x < NOTES_X and s.y > CY + R_OUTER + 5:
+                        self.assertLess(right(s), NOTES_X - 3, s)
+                # The pieces and their labels keep clear of the steps beside them.
+                for s in gnomon_sheet:
+                    if isinstance(s, Line) and min(s.x1, s.x2) < STEPS_X - 1:
+                        self.assertLess(max(s.x1, s.x2), STEPS_X - 5, (dial.latitude, s))
+                    if isinstance(s, Text) and s.x < STEPS_X and s.y > 36:
+                        self.assertLess(right(s), STEPS_X - 3, (dial.latitude, s))
 
     def test_title_is_in_the_corner_clear_of_the_dial(self):
         long_name = "Lisbon, on the windowsill of the room that faces the river and the bridge"
@@ -469,6 +608,117 @@ class SheetTest(unittest.TestCase):
                 self.assertIn(str(hour), text)
 
 
+class PdfTest(unittest.TestCase):
+    def setUp(self):
+        self.dial = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1)
+        self.pages = sheet_pages(self.dial, "Lisbon")
+        self.pdf = to_pdf(self.pages, title="Lisbon")
+
+    def test_pdf_is_two_a4_pages_that_a_reader_can_find(self):
+        self.assertTrue(self.pdf.startswith(b"%PDF-1."))
+        objects = pdf_objects(self.pdf)
+        catalogue = objects[int(re.search(rb"/Root (\d+) 0 R", self.pdf).group(1))]
+        self.assertIn("/Type /Catalog", catalogue)
+        self.assertIn("/PrintScaling /None", catalogue)
+        pages = [body for body in objects.values() if "/Type /Page " in body]
+        self.assertEqual(len(pages), 2)
+        self.assertEqual(len(pdf_pages(self.pdf)), 2)
+        for page in pages:
+            width, height = map(float, re.search(r"/MediaBox \[0 0 (\S+) (\S+)\]", page).groups())
+            self.assertAlmostEqual(width / 72 * 25.4, 210, places=2)
+            self.assertAlmostEqual(height / 72 * 25.4, 297, places=2)
+            # The text is set in fonts every viewer and printer has, so none is carried.
+            for font in re.findall(r"/F\d (\d+) 0 R", page):
+                self.assertRegex(objects[int(font)], r"/Subtype /Type1 /BaseFont /Helvetica(-Bold)? ")
+        info = objects[int(re.search(rb"/Info (\d+) 0 R", self.pdf).group(1))]
+        title = bytes.fromhex(re.search(r"/Title <(\w+)>", info).group(1)).decode("utf-16")
+        self.assertEqual(title, "Lisbon")
+        # Nothing depends on the day it was made: the same dial gives the same file.
+        self.assertEqual(self.pdf, to_pdf(sheet_pages(self.dial, "Lisbon"), title="Lisbon"))
+
+    def test_pdf_page_is_drawn_in_millimetres_from_its_top_left_corner(self):
+        for drawing in pdf_pages(self.pdf):
+            scale, zero, zero_too, flip, left, top = map(float, drawing.split(" cm\n")[0].split())
+            self.assertEqual((zero, zero_too, left), (0, 0, 0))
+            # A millimetre is 72 / 25.4 points, to within a hair's breadth across the sheet.
+            self.assertAlmostEqual(scale * 210, 210 * 72 / 25.4, places=3)
+            self.assertEqual(flip, -scale)
+            self.assertAlmostEqual(top, 297 * 72 / 25.4, places=2)
+        dial_sheet, gnomon_sheet = pdf_pages(self.pdf)
+        # The outer circle of the dial, as four curves through its compass points.
+        for point in ("192 111", "105 198", "18 111", "105 24"):
+            self.assertIn(f" {point} c\n", dial_sheet)
+        # The thick line the gnomon stands on, from the centre toward the arrow.
+        self.assertIn("1.2 w [] 0 d\n105 111 m 105 56 l S\n", dial_sheet)
+        # The dashed line that carries it on to the numerals, and a filled arrow.
+        self.assertIn("0.2 w [1.2 1.2] 0 d\n105 56 m 105 47 l S\n", dial_sheet)
+        self.assertIn("0 g\n105 15 m 102 22 l 108 22 l f\n", dial_sheet)
+        # The check square is 50 mm each way on both sheets.
+        self.assertIn("18 214 m 68 214 l S\n68 214 m 68 264 l S\n", dial_sheet)
+        self.assertRegex(gnomon_sheet, r"18 (\S+) m 68 \1 l S\n68 \1 m 68 \S+ l S\n")
+
+    def test_every_line_and_text_of_the_sheets_is_in_the_pdf(self):
+        for shapes, drawing in zip(self.pages, pdf_pages(self.pdf)):
+            self.assertEqual(sum(isinstance(s, Line) for s in shapes), drawing.count(" l S\n"))
+            self.assertEqual(sum(isinstance(s, Text) for s in shapes), drawing.count(" Tj ET\n"))
+            hollow = sum(isinstance(s, Circle) and not s.filled for s in shapes)
+            self.assertEqual(hollow, drawing.count(" c\ns\n"))
+            # Text is turned the right way up again on a page drawn downward.
+            self.assertEqual(drawing.count(" Tf 1 0 0 -1 "), drawing.count(" Tj ET\n"))
+
+    def test_pdf_centres_text_by_the_width_of_its_letters(self):
+        self.assertAlmostEqual(text_width("12", 6), 6 * 1.112)
+        self.assertAlmostEqual(text_width("summer time", 3.2), 3.2 * 5.778)
+        self.assertAlmostEqual(text_width("Gnomon", 5, bold=True), 5 * 4.111)
+        self.assertAlmostEqual(text_width("−14", 2.5), text_width("+14", 2.5) - 2.5 * 0.028)
+        self.assertAlmostEqual(text_width("Café 38.72° N", 4), text_width("Cafe 38.72  N", 4) + 4 * 0.122)
+        drawing = pdf_pages(self.pdf)[0]
+        numerals = [s for s in self.pages[0] if isinstance(s, Text) and s.text == "12"]
+        self.assertEqual(len(numerals), 2)
+        for numeral in numerals:
+            font = "F2" if numeral.bold else "F1"
+            left = numeral.x - numeral.size * 0.556
+            baseline = numeral.y + 0.35 * numeral.size
+            found = re.search(rf"/{font} {numeral.size:g} Tf 1 0 0 -1 (\S+) (\S+) Tm \(12\) Tj", drawing)
+            self.assertAlmostEqual(float(found.group(1)), left, places=3)
+            self.assertAlmostEqual(float(found.group(2)), baseline, places=3)
+        self.assertIn("/F2 5 Tf 1 0 0 -1 18 18.75 Tm (Lisbon) Tj ET\n", drawing)
+
+    def test_pdf_text_keeps_its_signs_and_brackets(self):
+        dial_sheet, gnomon_sheet = pdf_pages(self.pdf)
+        # Every number to subtract in the table of minutes keeps its sign.
+        signed = [s.text for s in self.pages[0] if isinstance(s, Text) and s.text.startswith("−")]
+        self.assertGreater(len(signed), 30)
+        self.assertEqual(len(re.findall(r"\(\\226\d+\) Tj", dial_sheet)), len(signed))
+        self.assertIn("(\\22616) Tj", dial_sheet)
+        self.assertIn("(+14) Tj", dial_sheet)
+        self.assertIn("(38.72\\260 N, 9.14\\260 W) Tj", dial_sheet)
+        self.assertIn("\\(UTC+1\\)", dial_sheet)
+        self.assertIn("(Gnomon: 38.7\\260 at the dot) Tj", gnomon_sheet)
+        drawing = pdf_pages(to_pdf([[Text(20, 20, "Café (back\\slash) — São Tomé", 4, anchor="start")]]))[0]
+        self.assertIn("(Caf\\351 \\(back\\\\slash\\) \\227 S\\343o Tom\\351) Tj", drawing)
+        # After the two lines that head the file, it is plain ASCII.
+        self.assertTrue(self.pdf.split(b"\n", 2)[2].isascii())
+
+    def test_pdf_refuses_letters_its_fonts_lack(self):
+        with self.assertRaises(ValueError) as caught:
+            to_pdf([[Text(20, 20, "Łódź", 4)]])
+        self.assertIn("'Ł' or 'ź'", str(caught.exception))
+        self.assertIn(".svg", str(caught.exception))
+
+    def test_picture_of_a_moment_is_one_page_as_tall_as_it_needs(self):
+        moment = look(self.dial, datetime(2026, 6, 21, 16, 0, tzinfo=timezone.utc))
+        shapes, height = picture(self.dial, moment, "Lisbon")
+        pdf = to_pdf([shapes], height, "Lisbon")
+        (drawing,) = pdf_pages(pdf)
+        box = re.search(rb"/MediaBox \[0 0 (\S+) (\S+)\]", pdf)
+        self.assertAlmostEqual(float(box.group(2)) / 72 * 25.4, height, places=2)
+        self.assertAlmostEqual(float(drawing.split(" cm\n")[0].split()[5]), float(box.group(2)), places=2)
+        # The shadow is grey and lies under the face, which is drawn after it.
+        self.assertLess(drawing.index("0.769 g\n"), drawing.index(" c\ns\n"))
+        self.assertRegex(drawing, r"0\.769 g\n\S+ \S+ m (\S+ \S+ l )+f\n")
+
+
 class WallFaceTest(unittest.TestCase):
     """The face of a wall dial: a frame that the hour lines fan out across."""
 
@@ -497,7 +747,7 @@ class WallFaceTest(unittest.TestCase):
         self.assertIn("Wall sundial", words)
         self.assertIn("Hang the dial flat on the wall with its arrow at the top", words)
         self.assertIn("the sides of its frame along a plumb line.", words)
-        self.assertIn("glue it square on the thick line", words)
+        self.assertIn("It stands square on the thick line, its dot on the centre.", words)
         self.assertNotIn("level", words)
         self.assertNotIn("true north", words)
         # The wall and the place stand under the title, above the frame of the dial.
@@ -1601,7 +1851,58 @@ class CommandLineTest(unittest.TestCase):
             self.assertIn("Lisbon — 38.72° N, 9.14° W", out.getvalue())
             self.assertIn(f"Wrote {path}", out.getvalue())
             self.assertIn("12h    -5.7", out.getvalue())
-            ET.parse(path)
+            # An SVG holds one page, so the gnomon's sheet goes in a file of its own.
+            self.assertIn("the gnomon to cut out is in dial-gnomon.svg", " ".join(out.getvalue().split()))
+            self.assertEqual(sorted(f.name for f in Path(folder).iterdir()), ["dial-gnomon.svg", "dial.svg"])
+            svg = "{http://www.w3.org/2000/svg}"
+            texts = [t.text for t in ET.parse(path).getroot().iter(f"{svg}text")]
+            self.assertIn("Lisbon", texts)
+            self.assertNotIn("Gnomon: 38.7° at the dot", texts)
+            parts = ET.parse(Path(folder) / "dial-gnomon.svg").getroot()
+            self.assertEqual(parts.get("viewBox"), "0 0 210 297")
+            self.assertIn("Gnomon: 38.7° at the dot", [t.text for t in parts.iter(f"{svg}text")])
+
+    def test_run_writes_a_pdf_of_both_sheets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "dial.PDF"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(["38.72N", "9.14W", "--utc-offset", "0", "--name", "Lisbon", "-o", str(path)])
+            self.assertIn(
+                f"Wrote {path} (two A4 pages to print: the dial, then the gnomon to cut out).",
+                " ".join(out.getvalue().split()),
+            )
+            self.assertEqual([f.name for f in Path(folder).iterdir()], ["dial.PDF"])
+            dial_sheet, gnomon_sheet = pdf_pages(path.read_bytes())
+            self.assertIn("(Lisbon) Tj", dial_sheet)
+            self.assertIn("(Gnomon: 38.7\\260 at the dot) Tj", gnomon_sheet)
+            # --at draws its picture in a PDF too, beside the sheets and not over them.
+            sheets = path.read_bytes()
+            with contextlib.redirect_stdout(out):
+                main(["38.72N", "9.14W", "--utc-offset", "0", "-o", str(path), "--at", "21 June 2026 16:00"])
+            self.assertIn(f"Wrote {Path(folder) / 'dial-shadow.PDF'}", out.getvalue())
+            self.assertEqual(path.read_bytes(), sheets)
+            (drawing,) = pdf_pages((Path(folder) / "dial-shadow.PDF").read_bytes())
+            self.assertIn("0.769 g\n", drawing)
+
+    def test_output_must_be_a_pdf_or_an_svg_that_can_be_written(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name, title, message in [
+                ("dial.png", "Lisbon", "-o needs a name ending .pdf or .svg, not 'dial.png'"),
+                ("dial", "Lisbon", "-o needs a name ending .pdf or .svg, not 'dial'"),
+                ("dial.pdf", "Łódź", "a PDF's built-in font has no 'Ł' or 'ź'"),
+            ]:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                    main(["51.77N", "19.46E", "--utc-offset", "1", "--name", title]
+                         + ["-o", str(Path(folder) / name)])
+                self.assertIn(message, err.getvalue())
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            # An SVG is drawn with whatever fonts the viewer has, so any name will do.
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["51.77N", "19.46E", "--utc-offset", "1", "--name", "Łódź"]
+                     + ["-o", str(Path(folder) / "dial.svg")])
+            self.assertIn("Łódź", (Path(folder) / "dial.svg").read_text(encoding="utf-8"))
 
     def test_wall_report_says_how_the_dial_hangs(self):
         dial = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1, wall=225)
@@ -1749,6 +2050,7 @@ class CommandLineTest(unittest.TestCase):
         for columns, lines in [(80, 24), (50, 40), (200, 60)]:
             for path, out in [
                 (folder / "dial.svg", report(dial, "Lisbon", folder / "dial.svg", columns, lines)),
+                (folder / "dial.pdf", report(dial, "Lisbon", folder / "dial.pdf", columns, lines)),
                 (
                     folder / "dial-shadow.svg",
                     moment_report(dial, "Lisbon", moment, folder / "dial-shadow.svg", columns, lines),
@@ -1788,14 +2090,15 @@ class BundleTest(unittest.TestCase):
             bundle(archive)
             # Run from another directory, so nothing is picked up from this checkout.
             run = subprocess.run(
-                [sys.executable, str(archive), "38.72N", "9.14W", "--utc-offset", "0", "-o", "dial.svg"],
+                [sys.executable, str(archive), "38.72N", "9.14W", "--utc-offset", "0"],
                 cwd=folder,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertIn("Wrote dial.svg", run.stdout)
-            ET.parse(Path(folder) / "dial.svg")
+            # With no name given for it, the file is the PDF to print.
+            self.assertIn("Wrote sundial.pdf", run.stdout)
+            self.assertEqual(len(pdf_pages((Path(folder) / "sundial.pdf").read_bytes())), 2)
 
 
 if __name__ == "__main__":

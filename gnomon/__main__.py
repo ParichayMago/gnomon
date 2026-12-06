@@ -15,15 +15,17 @@ from zoneinfo import ZoneInfo
 
 from .aim import aim_report
 from .dial import Dial, make_dial
+from .pdf import to_pdf
 from .shadow import Moment, describe, look, picture, shadow_shapes
 from .sheet import (
+    PAGE_HEIGHT,
     face_box,
     face_shapes,
     format_site,
     minutes_to_add,
     reading_note,
     ring_shifts,
-    sheet_shapes,
+    sheet_pages,
     to_svg,
 )
 from .terminal import preview
@@ -217,7 +219,10 @@ def report(
         gnomon,
         correction_note(dial, date.today()),
     ]
-    what = "A4 sheet with the dial, the gnomon to cut out, and notes"
+    if is_pdf(output):
+        what = "two A4 pages to print: the dial, then the gnomon to cut out"
+    else:
+        what = f"the dial, on A4; the gnomon to cut out is in {gnomon_file(output).name}"
     summary, rows = under_picture(notes, output, what, columns)
     room = max(lines - 1 - rows, PICTURE_MIN_ROWS)
 
@@ -261,12 +266,31 @@ def moment_report(
     return preview(shapes, face_box(dial), min(columns, PICTURE_MAX_COLUMNS), room) + summary
 
 
+def is_pdf(output: Path) -> bool:
+    return output.suffix.lower() == ".pdf"
+
+
+def gnomon_file(output: Path) -> Path:
+    """Where the gnomon's sheet goes when the dial's is an SVG, which holds one page."""
+    return output.with_name(f"{output.stem}-gnomon{output.suffix}")
+
+
+def write(path: Path, content: str | bytes) -> None:
+    try:
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content, encoding="utf-8")
+    except OSError as error:
+        sys.exit(f"gnomon: cannot write {path}: {error.strerror}")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="gnomon",
         description="Lay out a sundial for a place, to lie level or, with --wall, to "
-        "hang on a wall: a preview in the terminal and a printable A4 SVG sheet "
-        "with the dial and its gnomon. "
+        "hang on a wall: a preview in the terminal and a PDF to print on A4, the "
+        "dial on one page and its gnomon to cut out on the next. "
         "With --at, the dial as it will look at some moment, to check it. "
         "With --aim, help to point the finished dial the right way. "
         "With --measure-wall, which way a wall faces, worked out from a shadow on it; "
@@ -333,11 +357,15 @@ def main(argv: list[str] | None = None) -> None:
         "-o",
         "--output",
         type=Path,
-        default=Path("sundial.svg"),
-        help="SVG file to write (default: %(default)s); --at leaves it alone and "
-        "writes its picture beside it, with -shadow added to the name",
+        default=Path("sundial.pdf"),
+        help="file to write (default: %(default)s): a PDF of both pages, or with a "
+        "name ending .svg an SVG of the dial, with the gnomon in a second one "
+        "beside it; --at leaves it alone and writes its picture beside it, with "
+        "-shadow added to the name",
     )
     args = parser.parse_args(argv)
+    if args.output.suffix.lower() not in (".pdf", ".svg"):
+        parser.error(f"-o needs a name ending .pdf or .svg, not {args.output.name!r}")
 
     if hasattr(sys.stdout, "reconfigure"):
         # The preview uses braille characters and the notes degree signs, which
@@ -386,13 +414,20 @@ def main(argv: list[str] | None = None) -> None:
         moment = look(dial, watch)
         # Never over the sheet itself: a printed shadow would spoil the dial.
         output = output.with_name(f"{output.stem}-shadow{output.suffix}")
-        svg = to_svg(*picture(dial, moment, args.name))
+        shapes, height = picture(dial, moment, args.name)
+        pages = [shapes]
     else:
-        svg = to_svg(sheet_shapes(dial, args.name))
-    try:
-        output.write_text(svg, encoding="utf-8")
-    except OSError as error:
-        sys.exit(f"gnomon: cannot write {output}: {error.strerror}")
+        pages, height = sheet_pages(dial, args.name), PAGE_HEIGHT
+    if is_pdf(output):
+        try:
+            files = {output: to_pdf(pages, height, args.name or format_site(dial))}
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        names = [output, gnomon_file(output)]
+        files = {name: to_svg(shapes, height) for name, shapes in zip(names, pages)}
+    for path, content in files.items():
+        write(path, content)
 
     if moment:
         lines = moment_report(dial, args.name, moment, output, size.columns, size.lines)
