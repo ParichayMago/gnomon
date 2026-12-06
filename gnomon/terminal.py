@@ -1,5 +1,7 @@
 """Draw sheet shapes in the terminal with braille characters."""
 
+from __future__ import annotations
+
 import math
 
 from .sheet import Circle, Line, Polygon, Text

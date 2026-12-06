@@ -1,5 +1,7 @@
 """Aiming the dial: watch times at which the shadow should lie on a printed mark."""
 
+from __future__ import annotations
+
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -28,7 +30,7 @@ def sightings(dial: Dial, zone: ZoneInfo, day: date) -> list[Sighting]:
     midnight = datetime(day.year, day.month, day.day, tzinfo=standard_time)
     found = []
     for mark in dial.marks:
-        if not (mark.time * 2).is_integer():
+        if mark.time * 2 % 1:
             continue
         if sun_altitude(dial.latitude, declination, dial.hour_angle(mark.time)) < MIN_SUN_ALTITUDE:
             continue

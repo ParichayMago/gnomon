@@ -1,6 +1,8 @@
 import contextlib
 import io
 import math
+import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -8,6 +10,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from bundle import bundle
 from gnomon.__main__ import coordinate, main, report, zone_offsets
 from gnomon.aim import aim_report, describe_mark, sightings
 from gnomon.dial import (
@@ -336,6 +339,23 @@ class CommandLineTest(unittest.TestCase):
                 main(["38.72N", "9.14W", "--tz", "Europe/Lisbon", "--aim", "-o", str(path)])
             self.assertIn("in Europe/Lisbon.", out.getvalue().splitlines()[0])
             self.assertFalse(path.exists())
+
+
+class BundleTest(unittest.TestCase):
+    def test_single_file_bundle_runs_on_its_own(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / "gnomon.pyz"
+            bundle(archive)
+            # Run from another directory, so nothing is picked up from this checkout.
+            run = subprocess.run(
+                [sys.executable, str(archive), "38.72N", "9.14W", "--utc-offset", "0", "-o", "dial.svg"],
+                cwd=folder,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Wrote dial.svg", run.stdout)
+            ET.parse(Path(folder) / "dial.svg")
 
 
 if __name__ == "__main__":

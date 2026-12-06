@@ -6,6 +6,8 @@ celestial pole: true north in the northern hemisphere, true south in the
 southern.
 """
 
+from __future__ import annotations
+
 import math
 from dataclasses import dataclass, replace
 

@@ -4,7 +4,7 @@ Lays out a flat (horizontal) sundial for a place on Earth. It shows the dial
 in the terminal and writes an A4 SVG sheet with the dial face, a gnomon to cut
 out, and the adjustments needed to turn a reading into clock time.
 
-It needs only Python 3.10 or newer; nothing to install.
+It needs only Python 3.9 or newer; nothing to install.
 
 ```
 python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon -o lisbon.svg
@@ -47,6 +47,21 @@ printed mark the shadow should lie on at that moment, named by the ring of
 numbers in use for the season. With the dial level in the sun, wait for one of
 the times and turn the dial until the shadow lies on that mark. It draws
 nothing and writes no file, and it relies on this computer's clock being right.
+
+## Taking it to another computer
+
+`--aim` reads the clock of the computer it runs on, so run it on the one you
+have with you. To carry the tool as a single file:
+
+```
+python3 bundle.py            # writes dist/gnomon.pyz
+```
+
+Copy `gnomon.pyz` across and run it with the same arguments:
+
+```
+python3 gnomon.pyz 38.72N 9.14W --tz Europe/Lisbon --aim
+```
 
 ## Limits
 

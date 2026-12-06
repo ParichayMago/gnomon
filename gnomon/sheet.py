@@ -5,6 +5,8 @@ growing downward. The SVG file and the terminal preview are both drawn from
 these shapes.
 """
 
+from __future__ import annotations
+
 import math
 import textwrap
 from dataclasses import dataclass
@@ -92,7 +94,7 @@ def ring_shifts(dial: Dial) -> list[float]:
     """
     summer = dial.summer_hours
     # Numerals can only sit on the quarter-hour marks.
-    if dial.utc_offset is not None and summer and (summer * 4).is_integer():
+    if dial.utc_offset is not None and summer and summer * 4 % 1 == 0:
         return [summer, 0]
     return [0]
 
