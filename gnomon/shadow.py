@@ -3,8 +3,8 @@ and what that reads against a watch.
 
 Nothing here reuses the way the hour lines were laid out. The sun's position
 comes straight from the date and time, and the shadow is that of the gnomon as
-cut out, cast onto the plate. So a reading that agrees with the watch is a
-check on the dial, not a restatement of it.
+cut out, cast onto the plate where it lies or hangs. So a reading that agrees
+with the watch is a check on the dial, not a restatement of it.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .aim import MIN_SUN_ALTITUDE
-from .dial import Dial, sun_coordinates
+from .dial import Dial, compass_point, sun_coordinates, sun_vector
 from .sheet import (
     CX,
     CY,
@@ -23,17 +23,21 @@ from .sheet import (
     Line,
     Polygon,
     Text,
+    face_centre,
+    face_outline,
     face_shapes,
     format_offset,
-    format_place,
+    format_site,
+    gnomon_foot,
     gnomon_size,
-    inner_radius,
+    line_reach,
     minutes_to_add,
+    ring_name,
     ring_shifts,
 )
 
-COMPASS = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
 CAPTION_WRAP = 96  # characters per line that fit across the picture
+TITLE_WRAP = 64  # and of the larger, bold title, which names the wall as well as the place
 
 
 @dataclass(frozen=True)
@@ -41,8 +45,11 @@ class Moment:
     watch: datetime  # what a watch in the dial's time zone shows
     altitude: float  # of the sun, degrees above the horizon
     bearing: float  # of the sun, degrees clockwise from true north
+    # Of the sun above the plate, degrees: on a wall, how far in front of the wall
+    # it stands, negative when it is behind; on a flat dial, the altitude again.
+    clearance: float
     # Where the shadow of the gnomon's top falls, in mm right of and above the dial
-    # centre as the face is drawn. None while the sun is down.
+    # centre as the face is drawn. None while the sun is down or behind the plate.
     tip: tuple[float, float] | None
 
     @property
@@ -54,27 +61,27 @@ class Moment:
 def sun_direction(when: datetime, latitude: float, longitude: float) -> tuple[float, float, float]:
     """Unit vector from a place toward the sun: its east, north and upward parts."""
     greenwich_hour_angle, declination = sun_coordinates(when)
-    hour_angle = math.radians(greenwich_hour_angle + longitude)
-    lat, dec = math.radians(latitude), math.radians(declination)
-    return (
-        -math.cos(dec) * math.sin(hour_angle),
-        math.cos(lat) * math.sin(dec) - math.sin(lat) * math.cos(dec) * math.cos(hour_angle),
-        math.sin(lat) * math.sin(dec) + math.cos(lat) * math.cos(dec) * math.cos(hour_angle),
-    )
+    return sun_vector(latitude, declination, greenwich_hour_angle + longitude)
 
 
 def look(dial: Dial, watch: datetime) -> Moment:
     """The sun and the gnomon's shadow at the moment a watch shows `watch`."""
-    east, north, up = sun_direction(watch, dial.latitude, dial.longitude)
+    sun = sun_direction(watch, dial.latitude, dial.longitude)
+    east, north, up = sun
+    right, top, out = dial.on_plate(sun)
     tip = None
-    if up > 0:
-        base, height = gnomon_size(dial)
-        # The face is drawn with the gnomon line upward: north at the top in the
-        # northern hemisphere, south at the top in the southern.
-        flip = 1 if dial.latitude > 0 else -1
-        tip = (-flip * height * east / up, base - flip * height * north / up)
+    if up > 0 and out > 0:
+        # The gnomon's top stands its height out from its foot; its shadow falls
+        # where the line from the sun through the top meets the plate.
+        _, height = gnomon_size(dial)
+        foot_x, foot_y = gnomon_foot(dial)
+        tip = (foot_x - height * right / out, foot_y - height * top / out)
     return Moment(
-        watch, math.degrees(math.asin(up)), math.degrees(math.atan2(east, north)) % 360, tip
+        watch,
+        math.degrees(math.asin(up)),
+        math.degrees(math.atan2(east, north)) % 360,
+        math.degrees(math.asin(out)),
+        tip,
     )
 
 
@@ -96,6 +103,23 @@ def read_marks(dial: Dial, angle: float) -> float | None:
             if 0 <= part < 1:
                 return before.time + part / 4
     return None
+
+
+def mark_angle(dial: Dial, time: float) -> float | None:
+    """Where a shadow lies that reads `time` against the dial's marks: `read_marks` backwards.
+
+    Returns its direction, measured as the marks are, or None if the dial has
+    no marks there.
+    """
+    quarter = math.floor(time * 4)
+    part = time * 4 - quarter
+    by_time = {mark.time: mark for mark in dial.marks}
+    before, after = by_time.get(quarter % 96 / 4), by_time.get((quarter + 1) % 96 / 4)
+    if before is None or (after is None and part):
+        return None
+    if after is None:
+        return before.angle
+    return before.angle + part * _turn(after.angle - before.angle)
 
 
 def _clock(minutes: int) -> str:
@@ -124,16 +148,22 @@ def describe(dial: Dial, moment: Moment) -> list[str]:
         f"{watch:%A} {watch.day} {watch:%B} {watch.year}, {watch:%H:%M} on your watch ({kept})."
     ]
 
-    if moment.tip is None:
+    if moment.altitude <= 0:
         below = max(1, round(-moment.altitude))
         return sentences + [
             f"The sun is down then, {below}° below the horizon, so there is no shadow to read."
         ]
-    where = COMPASS[round(moment.bearing / 45) % 8]
-    sun = f"The sun is {moment.altitude:.0f}° up in the {where} (bearing {moment.bearing:.0f}°)."
-    if moment.altitude < MIN_SUN_ALTITUDE:
-        sun += " That is low, so the shadow is long and faint."
-    sentences.append(sun)
+    where = compass_point(moment.bearing)
+    sun = f"The sun is {moment.altitude:.0f}° up in the {where} (bearing {moment.bearing:.0f}°)"
+    if moment.tip is None:
+        return sentences + [f"{sun}, behind the wall, so there is no shadow to read."]
+    if moment.clearance < MIN_SUN_ALTITUDE:
+        on_wall = dial.wall is not None and moment.altitude >= MIN_SUN_ALTITUDE
+        why = "It only grazes the wall" if on_wall else "That is low"
+        sun += f". {why}, so the shadow is long and faint"
+    elif moment.altitude < MIN_SUN_ALTITUDE:
+        sun += ". That is low, so the shadow is faint"
+    sentences.append(f"{sun}.")
 
     time = read_marks(dial, moment.angle)
     if time is None:
@@ -143,8 +173,7 @@ def describe(dial: Dial, moment: Moment) -> list[str]:
     shown = round((time + shift) * 60)
     reading = f"The shadow's edge reads {_clock(shown)}"
     if len(rings) > 1:
-        ring = "bold inner" if shift else "outer"
-        reading = f"On the {ring} ring the shadow's edge reads {_clock(shown)}"
+        reading = f"On the {ring_name(dial, shift)} ring the shadow's edge reads {_clock(shown)}"
     if watch_shift == shift:
         sentences.append(f"{reading}, {_against_watch(shown, watch)}.")
     else:
@@ -167,12 +196,12 @@ def describe(dial: Dial, moment: Moment) -> list[str]:
     return sentences
 
 
-def _clip_to_circle(points: list[tuple[float, float]], radius: float) -> list[tuple[float, float]]:
-    """The part of a polygon within `radius` of the origin (a circle of many short sides)."""
-    sides = 180
-    for side in range(sides):
-        a = 2 * math.pi * side / sides
-        inside = [radius - (x * math.cos(a) + y * math.sin(a)) for x, y in points]
+def _clip(
+    points: list[tuple[float, float]], sides: list[tuple[float, float, float]]
+) -> list[tuple[float, float]]:
+    """The part of a polygon inside the straight sides that `face_outline` gives."""
+    for across, up, distance in sides:
+        inside = [distance - (x * across + y * up) for x, y in points]
         kept = []
         for i, (x, y) in enumerate(points):
             j = (i + 1) % len(points)
@@ -189,17 +218,17 @@ def shadow_shapes(dial: Dial, moment: Moment) -> list:
     """The gnomon's shadow on the dial face, to draw underneath `face_shapes`."""
     if moment.tip is None:
         return []
-    base, _ = gnomon_size(dial)
-    # The gnomon stands on the line from the centre to (0, base); its shadow is the
+    centre_x, centre_y = face_centre(dial)
+    # The gnomon stands on the line from the centre to its foot; its shadow is the
     # triangle from that line out to where the shadow of its top falls.
-    outline = _clip_to_circle([(0, 0), (0, base), moment.tip], R_OUTER)
-    shapes: list = [Polygon(tuple((CX + x, CY - y) for x, y in outline), shade=True)]
-    reach, inner = math.hypot(*moment.tip), inner_radius(dial)
+    outline = _clip([(0, 0), gnomon_foot(dial), moment.tip], face_outline(dial))
+    shapes: list = [Polygon(tuple((centre_x + x, centre_y - y) for x, y in outline), shade=True)]
+    reach, inner = math.hypot(*moment.tip), line_reach(dial, moment.angle)
     if reach < inner:
         # Carry the edge on to the numerals, as the eye does when the shadow is short.
         x, y = moment.tip
-        end = (CX + x * inner / reach, CY - y * inner / reach)
-        shapes.append(Line(CX + x, CY - y, *end, 0.25, dashed=True))
+        end = (centre_x + x * inner / reach, centre_y - y * inner / reach)
+        shapes.append(Line(centre_x + x, centre_y - y, *end, 0.25, dashed=True))
     return shapes
 
 
@@ -207,10 +236,12 @@ def picture(dial: Dial, moment: Moment, name: str | None) -> tuple[list, float]:
     """Shapes of the dial face with the shadow on it and a caption, and the height they need."""
     shapes = shadow_shapes(dial, moment) + face_shapes(dial)
     x, y = CX - R_OUTER, CY + R_OUTER + 10
-    place = format_place(dial)
-    title = f"{name} — {place}" if name else place
-    shapes.append(Text(x, y, title, 4, anchor="start", bold=True))
-    y += 6.5
+    site = format_site(dial)
+    title = f"{name} — {site}" if name else site
+    for line in textwrap.wrap(title, TITLE_WRAP):
+        shapes.append(Text(x, y, line, 4, anchor="start", bold=True))
+        y += 5.2
+    y += 1.3
     for sentence in describe(dial, moment):
         for line in textwrap.wrap(sentence, CAPTION_WRAP):
             shapes.append(Text(x, y, line, 3.2, anchor="start"))

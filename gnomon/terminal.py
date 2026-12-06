@@ -51,9 +51,17 @@ class _Canvas:
                     if (px + py // 2) % 2 == 0:
                         self.dot(px, py)
 
-    def write(self, x: float, y: float, text: str, centred: bool) -> None:
+    def write(self, x: float, y: float, text: str, centred: bool, yields: bool = False) -> None:
         row = math.floor(y) // 4
         column = math.floor(x) // 2 - (len(text) // 2 if centred else 0)
+        # Right up against other text two numerals would read as one. Text that yields
+        # steps a cell away from it, where that leaves it clear on both sides.
+        before, after = (row, column - 1) in self.text, (row, column + len(text)) in self.text
+        if yields and before != after:
+            moved = column + (1 if before else -1)
+            beyond = moved + len(text) if before else moved - 1
+            if (row, beyond) not in self.text and 0 <= moved <= self.columns - len(text):
+                column = moved
         for i, char in enumerate(text):
             if 0 <= row < self.rows and 0 <= column + i < self.columns:
                 self.text[row, column + i] = char
@@ -100,5 +108,5 @@ def preview(
             for (x1, y1), (x2, y2) in zip(corners, corners[1:] + corners[:1]):
                 canvas.line(x1, y1, x2, y2)
         elif isinstance(s, Text):
-            canvas.write(*at(s.x, s.y), s.text, centred=s.anchor == "middle")
+            canvas.write(*at(s.x, s.y), s.text, s.anchor == "middle", s.yields)
     return canvas.render()

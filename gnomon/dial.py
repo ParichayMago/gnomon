@@ -1,9 +1,13 @@
-"""Geometry of a horizontal sundial.
+"""Geometry of a sundial on a level plate or on a wall.
 
-Angles on the dial plate are in degrees, measured clockwise (seen from above)
-from the gnomon line. That line runs from the dial centre toward the elevated
-celestial pole: true north in the northern hemisphere, true south in the
-southern.
+Angles on the dial plate are in degrees, measured clockwise from the top of the
+face as it is drawn. On a level plate, seen from above, the top is the gnomon
+line, which runs from the dial centre toward the elevated celestial pole: true
+north in the northern hemisphere, true south in the southern. On a wall, seen
+by someone facing it, the top is straight up.
+
+Directions in the sky and on the ground are unit vectors, given as their east,
+north and upward parts.
 """
 
 from __future__ import annotations
@@ -15,6 +19,9 @@ from datetime import date, datetime, timedelta, timezone
 OBLIQUITY = 23.44  # tilt of the Earth's axis, degrees
 MIN_LATITUDE = 15.0  # closer to the equator the midday lines crowd together
 MAX_LATITUDE = 85.0
+# A wall dial's gnomon must rise as far from its plate as a flat dial's does at those latitudes.
+MIN_GNOMON_ANGLE, MAX_GNOMON_ANGLE = MIN_LATITUDE, MAX_LATITUDE
+COMPASS = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
 J2000 = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
 
 
@@ -30,12 +37,43 @@ class Dial:
     longitude: float  # degrees, east positive
     utc_offset: float | None  # hours; None means the dial reads local solar time
     summer_hours: float | None  # how far summer time moves the zone's clock; None if unknown
-    marks: tuple[Mark, ...]  # one per quarter hour the sun can be up
+    marks: tuple[Mark, ...]  # one per quarter hour the sun can shine on the plate
+    # Compass bearing a wall dial faces, in degrees clockwise from true north;
+    # None for a dial on a level plate.
+    wall: float | None = None
+
+    def on_plate(self, direction: tuple[float, float, float]) -> tuple[float, float, float]:
+        """How far a direction runs to the right on the face as drawn, toward its top
+        and out of the plate, toward whoever is reading the dial."""
+        east, north, up = direction
+        if self.wall is None:
+            flip = 1 if self.latitude > 0 else -1
+            return flip * east, flip * north, up
+        facing = math.radians(self.wall)
+        out = east * math.sin(facing) + north * math.cos(facing)
+        return north * math.sin(facing) - east * math.cos(facing), up, out
+
+    @property
+    def style(self) -> tuple[float, float, float]:
+        """Direction of the gnomon's shadow-casting edge from the dial centre, as
+        `on_plate` gives it. The edge is parallel to the Earth's axis, and of the
+        two ways along the axis this is the one that comes out of the plate."""
+        lat = math.radians(self.latitude)
+        right, top, out = self.on_plate((0.0, math.cos(lat), math.sin(lat)))
+        return (right, top, out) if out > 0 else (-right, -top, -out)
 
     @property
     def gnomon_angle(self) -> float:
         """Angle between the plate and the shadow-casting edge of the gnomon."""
-        return abs(self.latitude)
+        if self.wall is None:
+            return abs(self.latitude)
+        return math.degrees(math.asin(self.style[2]))
+
+    @property
+    def gnomon_line(self) -> float:
+        """Direction of the line the gnomon stands on, measured as the marks are."""
+        right, top, _ = self.style
+        return math.degrees(math.atan2(right, top))
 
     @property
     def pole(self) -> str:
@@ -67,37 +105,116 @@ def max_hour_angle(latitude: float) -> float:
     return 180.0 if x >= 1 else math.degrees(math.acos(-x))
 
 
+def sun_vector(latitude: float, declination: float, hour_angle: float) -> tuple[float, float, float]:
+    """Direction of the sun as seen from a latitude, from how far north of the
+    celestial equator it stands and its hour angle."""
+    lat, dec, h = (math.radians(v) for v in (latitude, declination, hour_angle))
+    return (
+        -math.cos(dec) * math.sin(h),
+        math.cos(lat) * math.sin(dec) - math.sin(lat) * math.cos(dec) * math.cos(h),
+        math.sin(lat) * math.sin(dec) + math.cos(lat) * math.cos(dec) * math.cos(h),
+    )
+
+
+def wall_shadow_angle(dial: Dial, hour_angle: float) -> float:
+    """Direction of the gnomon's shadow on a wall dial when the sun is at `hour_angle`.
+
+    The shadow lies where the plane through the gnomon's edge and the sun meets
+    the wall. That plane turns about the edge with the hour angle alone, so the
+    sun of the equinoxes stands for the sun of every day.
+    """
+    right, top, out = dial.style
+    sun_right, sun_top, sun_out = dial.on_plate(sun_vector(dial.latitude, 0, hour_angle))
+    # Taken this way round, the direction is on the shadow's side of the centre for any
+    # sun in front of the wall, even at an hour when the equinox sun itself is behind it.
+    across, along = right * sun_out - sun_right * out, top * sun_out - sun_top * out
+    return math.degrees(math.atan2(across, along))
+
+
+def wall_can_be_lit(dial: Dial, hour_angle: float) -> bool:
+    """Whether on some day of the year the sun at `hour_angle` is up and in front of the wall."""
+    steps = 60  # through the year's declinations, far finer than a quarter hour of sun
+    for step in range(-steps, steps + 1):
+        sun = sun_vector(dial.latitude, OBLIQUITY * step / steps, hour_angle)
+        # A sun exactly on the horizon and in the plane of the wall lights nothing.
+        if min(sun[2], dial.on_plate(sun)[2]) > 1e-9:
+            return True
+    return False
+
+
+def wall_limit(latitude: float, gnomon_angle: float) -> float:
+    """How far from due north or south a wall faces when its dial's gnomon rises
+    `gnomon_angle` from it, in degrees; 0 if no wall at that latitude gives as much."""
+    x = math.sin(math.radians(gnomon_angle)) / max(math.cos(math.radians(latitude)), 1e-12)
+    return 0.0 if x >= 1 else math.degrees(math.acos(x))
+
+
 def make_dial(
     latitude: float,
     longitude: float,
     utc_offset: float | None = None,
     summer_hours: float | None = None,
+    wall: float | None = None,
 ) -> Dial:
     """Compute the dial for a place.
 
     With `utc_offset` (the zone's standard time, in hours) the hour lines are
     shifted so the dial reads that zone's clock instead of local solar time.
     `summer_hours` says how far summer time then moves that clock, if known.
+    With `wall`, the compass bearing a wall faces, the dial is one to hang flat
+    on that wall instead of one to lie level.
     """
-    if not MIN_LATITUDE <= abs(latitude) <= MAX_LATITUDE:
+    if wall is None and not MIN_LATITUDE <= abs(latitude) <= MAX_LATITUDE:
         raise ValueError(
             f"latitude must be between {MIN_LATITUDE:g} and {MAX_LATITUDE:g} degrees "
             "north or south; a flat dial does not work well outside that range"
         )
+    if not -90 <= latitude <= 90:
+        raise ValueError("latitude must be between -90 and 90 degrees")
     if not -180 <= longitude <= 180:
         raise ValueError("longitude must be between -180 and 180 degrees")
     if utc_offset is not None and not -12 <= utc_offset <= 14:
         raise ValueError("UTC offset must be between -12 and +14 hours")
 
-    dial = Dial(latitude, longitude, utc_offset, summer_hours, ())
-    limit = max_hour_angle(latitude)
+    if wall is None:
+        dial = Dial(latitude, longitude, utc_offset, summer_hours, ())
+        limit = max_hour_angle(latitude)
+    else:
+        dial = Dial(latitude, longitude, utc_offset, summer_hours, (), wall % 360)
+        problem = wall_problem(dial)
+        if problem:
+            raise ValueError(problem)
     marks = []
     for quarter in range(24 * 4):
         time = quarter / 4
         hour_angle = dial.hour_angle(time)
-        if abs(hour_angle) <= limit:
-            marks.append(Mark(time, shadow_angle(latitude, hour_angle)))
+        if wall is None:
+            lit, angle = abs(hour_angle) <= limit, shadow_angle(latitude, hour_angle)
+        else:
+            lit, angle = wall_can_be_lit(dial, hour_angle), wall_shadow_angle(dial, hour_angle)
+        if lit:
+            marks.append(Mark(time, angle))
     return replace(dial, marks=tuple(marks))
+
+
+def wall_problem(dial: Dial) -> str | None:
+    """Why a wall will not take a dial and which walls at that latitude would, or
+    None if it will take one."""
+    if MIN_GNOMON_ANGLE <= dial.gnomon_angle <= MAX_GNOMON_ANGLE:
+        return None
+    flat = dial.gnomon_angle < MIN_GNOMON_ANGLE
+    problem = (
+        f"a dial on a wall facing {dial.wall:g} degrees at this latitude would have its "
+        f"gnomon {dial.gnomon_angle:.0f} degrees from the wall, too "
+        f"{'flat against it' if flat else 'nearly square to it'} to lay out well"
+    )
+    if flat:
+        limit = math.floor(wall_limit(dial.latitude, MIN_GNOMON_ANGLE))
+        if limit < 1:
+            return f"{problem}; no wall this near the pole does better"
+        return f"{problem}; the wall must face within {limit} degrees of due north or south"
+    limit = math.ceil(wall_limit(dial.latitude, MAX_GNOMON_ANGLE))
+    return f"{problem}; the wall must face at least {limit} degrees away from due north and south"
 
 
 def sun_coordinates(when: datetime) -> tuple[float, float]:
@@ -151,7 +268,9 @@ def solar_declination(day_of_year: int) -> float:
 
 def sun_altitude(latitude: float, declination: float, hour_angle: float) -> float:
     """Degrees the sun stands above the horizon; negative when it is down."""
-    lat, dec, h = (math.radians(v) for v in (latitude, declination, hour_angle))
-    return math.degrees(
-        math.asin(math.sin(lat) * math.sin(dec) + math.cos(lat) * math.cos(dec) * math.cos(h))
-    )
+    return math.degrees(math.asin(sun_vector(latitude, declination, hour_angle)[2]))
+
+
+def compass_point(bearing: float) -> str:
+    """The nearest of the eight compass points to a bearing in degrees."""
+    return COMPASS[round(bearing / 45) % 8]

@@ -1,4 +1,9 @@
-"""Aiming the dial: watch times at which the shadow should lie on a printed mark."""
+"""Aiming the dial: watch times at which the shadow should lie on a printed mark.
+
+A flat dial is turned until it does. A wall dial cannot be turned, so there the
+same times check that it hangs true and that the wall faces the way it was laid
+out for.
+"""
 
 from __future__ import annotations
 
@@ -7,10 +12,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from .dial import Dial, equation_of_time, solar_declination, sun_altitude
-from .sheet import ring_shifts
+from .dial import Dial, equation_of_time, solar_declination, sun_altitude, sun_vector
+from .sheet import ring_name, ring_shifts
 
-MIN_SUN_ALTITUDE = 5  # degrees; lower than this the shadow is too faint and long to use
+# Degrees; with the sun lower than this, or this close to grazing a wall, the
+# shadow is too faint and long to use.
+MIN_SUN_ALTITUDE = 5
 MAX_TIMES = 12
 
 
@@ -31,7 +38,12 @@ def sightings(dial: Dial, zone: ZoneInfo, day: date) -> list[Sighting]:
     for mark in dial.marks:
         if mark.time * 2 % 1:
             continue
-        if sun_altitude(dial.latitude, declination, dial.hour_angle(mark.time)) < MIN_SUN_ALTITUDE:
+        hour_angle = dial.hour_angle(mark.time)
+        if sun_altitude(dial.latitude, declination, hour_angle) < MIN_SUN_ALTITUDE:
+            continue
+        # On a wall the sun must also stand clear of the wall's own plane.
+        _, _, out = dial.on_plate(sun_vector(dial.latitude, declination, hour_angle))
+        if math.degrees(math.asin(out)) < MIN_SUN_ALTITUDE:
             continue
         watch = (midnight + timedelta(minutes=round(mark.time * 60 - fast))).astimezone(zone)
         shift = watch.utcoffset().total_seconds() / 3600 - dial.utc_offset
@@ -58,13 +70,15 @@ def aim_report(dial: Dial, zone: ZoneInfo, now: datetime) -> list[str]:
         (s for day in days for s in sightings(dial, zone, day) if s.watch > now + timedelta(minutes=1)),
         key=lambda sighting: sighting.watch,
     )[:MAX_TIMES]
+    on_wall = dial.wall is not None
     if not times:
+        if on_wall:
+            return lines + ["The sun does not shine on the wall well enough today or tomorrow."]
         return lines + ["The sun stays too low to aim the dial today or tomorrow."]
 
     def ring_note(sighting: Sighting) -> str:
-        if sighting.ring_shift:
-            return "on summer time, so use the bold inner numbers"
-        return "on winter time, so use the outer numbers"
+        season = "summer" if sighting.ring_shift else "winter"
+        return f"on {season} time, so use the {ring_name(dial, sighting.ring_shift)} numbers"
 
     two_rings = len(ring_shifts(dial)) > 1
     if two_rings:
@@ -77,10 +91,19 @@ def aim_report(dial: Dial, zone: ZoneInfo, now: datetime) -> list[str]:
         if two_rings and previous and previous.ring_shift != sighting.ring_shift:
             lines.append(f"  By now your watch is {ring_note(sighting)}:")
         lines.append(f"  {sighting.watch:%H:%M}   {describe_mark(sighting)}")
-    lines += [
-        "",
-        "Stand the dial level in the sun. When your watch shows one of these times,",
-        "turn the dial until the edge of the shadow that runs out from the centre",
-        "lies along that mark.",
-    ]
+    if on_wall:
+        lines += [
+            "",
+            "A wall cannot be turned, so this is a check. With the dial hung on the wall,",
+            "at each of these times the edge of the shadow that runs out from the centre",
+            "should lie along that mark. If it does not, and the arrow is straight up, the",
+            f"wall does not face {dial.wall:g}°: --showed finds what it does face from the reading.",
+        ]
+    else:
+        lines += [
+            "",
+            "Stand the dial level in the sun. When your watch shows one of these times,",
+            "turn the dial until the edge of the shadow that runs out from the centre",
+            "lies along that mark.",
+        ]
     return lines

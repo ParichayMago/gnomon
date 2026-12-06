@@ -19,7 +19,7 @@ from .shadow import Moment, describe, look, picture, shadow_shapes
 from .sheet import (
     face_box,
     face_shapes,
-    format_place,
+    format_site,
     minutes_to_add,
     reading_note,
     ring_shifts,
@@ -27,11 +27,15 @@ from .sheet import (
     to_svg,
 )
 from .terminal import preview
+from .wall import measure_report, reading_report
 
 PICTURE_MAX_COLUMNS = 72
 PICTURE_MIN_COLUMNS = 40  # narrower than this, the hour table goes below the picture
 PICTURE_MIN_ROWS = 12  # smaller than this the numerals collide; let a tiny window scroll
 GAP = 3
+
+COMPASS_POINTS = "N NNE NE ENE E ESE SE SSE S SSW SW WSW W WNW NW NNW".split()
+WALL_NOTE = "Each degree that bearing is out costs a few minutes; --measure-wall finds it."
 
 MONTH_NAMES = (
     "january february march april may june july august september october november december"
@@ -62,6 +66,32 @@ def coordinate(positive: str, negative: str):
         return -value if letter == negative else value
 
     return parse
+
+
+def bearing(text: str) -> float:
+    """Parse a compass bearing: degrees clockwise from true north, or a compass point."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*°?", text.strip())
+    if match and float(match.group(1)) <= 360:
+        return float(match.group(1)) % 360
+    point = re.sub(r"[\s-]", "", text.upper())
+    for word in ("NORTH", "EAST", "SOUTH", "WEST"):
+        point = point.replace(word, word[0])
+    if point not in COMPASS_POINTS:
+        raise argparse.ArgumentTypeError(
+            "expected a bearing in degrees clockwise from true north, such as 225, "
+            f"or a compass point such as SW or south-west, not {text!r}"
+        )
+    return COMPASS_POINTS.index(point) * 22.5
+
+
+def dial_time(text: str) -> int:
+    """Parse a time read off a dial's numbers, such as 15:23, as minutes of the day."""
+    match = re.fullmatch(r"(\d{1,2})(?:[:.h](\d{2}))?", text.strip().lower())
+    if match is None or int(match.group(1)) > 23 or int(match.group(2) or 0) > 59:
+        raise argparse.ArgumentTypeError(
+            f"expected a time read off the dial, such as 15:23, not {text!r}"
+        )
+    return int(match.group(1)) * 60 + int(match.group(2) or 0)
 
 
 def watch_time(text: str, clock: tzinfo) -> datetime:
@@ -128,6 +158,8 @@ def correction_note(dial: Dial, day: date) -> str:
         note = f"{when} add {minutes} min to the reading."
     else:
         note = f"{when} subtract {-minutes} min from the reading."
+    if dial.wall is not None:
+        return note + " To check the dial, add --aim."
     return note + " To aim the dial, add --aim."
 
 
@@ -166,20 +198,32 @@ def report(
     Together they fit a terminal of `columns` by `lines`, with a line to spare
     for the shell prompt, so the whole dial is on screen when the command ends.
     """
-    place = format_place(dial)
+    site = format_site(dial)
+    if dial.wall is None:
+        top = dial.pole
+        gnomon = f"The gnomon rises {dial.gnomon_angle:.1f}° from the plate and points true {top}."
+    else:
+        top = "the top"
+        # Straight up and straight down are neither way round.
+        turn = "anticlockwise" if -179.95 < dial.gnomon_line <= -0.05 else "clockwise"
+        gnomon = (
+            f"The gnomon rises {dial.gnomon_angle:.1f}° from the wall on the line "
+            f"{abs(dial.gnomon_line):.1f}° {turn} from {top}."
+        )
     notes = [
-        f"{name} — {place}" if name else place,
+        f"{name} — {site}" if name else site,
+        *([WALL_NOTE] if dial.wall is not None else []),
         reading_note(dial),
-        f"The gnomon rises {dial.gnomon_angle:.1f}° from the plate and points true {dial.pole}.",
+        gnomon,
         correction_note(dial, date.today()),
     ]
     what = "A4 sheet with the dial, the gnomon to cut out, and notes"
     summary, rows = under_picture(notes, output, what, columns)
     room = max(lines - 1 - rows, PICTURE_MIN_ROWS)
 
-    heading = ["Hour lines, in degrees", f"clockwise from {dial.pole}:"]
+    heading = ["Hour lines, in degrees", f"clockwise from {top}:"]
     if len(ring_shifts(dial)) > 1:
-        heading = ["Hour lines by winter", "time, in degrees", f"clockwise from {dial.pole}:"]
+        heading = ["Hour lines by winter", "time, in degrees", f"clockwise from {top}:"]
     angles = [f"{int(m.time):2d}h {m.angle:+7.1f}" for m in dial.hour_marks]
     shapes, box = face_shapes(dial), face_box(dial)
 
@@ -208,8 +252,8 @@ def moment_report(
 
     Like `report`, they fit a terminal of `columns` by `lines`.
     """
-    place = format_place(dial)
-    notes = [f"{name} — {place}" if name else place, *describe(dial, moment)]
+    site = format_site(dial)
+    notes = [f"{name} — {site}" if name else site, *describe(dial, moment)]
     what = "a picture of that moment; not for printing"
     summary, rows = under_picture(notes, output, what, columns)
     room = max(lines - 1 - rows, PICTURE_MIN_ROWS)
@@ -220,10 +264,13 @@ def moment_report(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="gnomon",
-        description="Lay out a horizontal sundial for a place: a preview in the "
-        "terminal and a printable A4 SVG sheet with the dial and its gnomon. "
+        description="Lay out a sundial for a place, to lie level or, with --wall, to "
+        "hang on a wall: a preview in the terminal and a printable A4 SVG sheet "
+        "with the dial and its gnomon. "
         "With --at, the dial as it will look at some moment, to check it. "
-        "With --aim, help to point the finished dial the right way.",
+        "With --aim, help to point the finished dial the right way. "
+        "With --measure-wall, which way a wall faces, worked out from a shadow on it; "
+        "with --showed, the same from what a dial already hanging on it showed.",
     )
     parser.add_argument("latitude", type=coordinate("N", "S"), help="degrees, e.g. 38.72 or 38.72N")
     parser.add_argument("longitude", type=coordinate("E", "W"), help="degrees, e.g. -9.14 or 9.14W")
@@ -235,6 +282,35 @@ def main(argv: list[str] | None = None) -> None:
         metavar="HOURS",
         help="read clock time for this standard-time offset from UTC, e.g. 0 or 5.5",
     )
+    wall = parser.add_mutually_exclusive_group()
+    wall.add_argument(
+        "--wall",
+        type=bearing,
+        metavar="BEARING",
+        help="lay out a dial to hang flat on a wall, instead of one to lie level: "
+        "the way the wall faces, in degrees clockwise from true north or as a "
+        "compass point, e.g. 225 or SW",
+    )
+    wall.add_argument(
+        "--measure-wall",
+        nargs=3,
+        metavar=("OUT", "ACROSS", "SIDE"),
+        help="instead of drawing a dial, work out the bearing to give --wall from "
+        "the shadow of a box held flat against the wall: how far the box stands "
+        "out, how far beyond the box its shadow reaches along the wall, and to "
+        "which side as you face the wall, e.g. --measure-wall 120 85 left; give "
+        "the time on your watch with --at",
+    )
+    parser.add_argument(
+        "--showed",
+        type=dial_time,
+        metavar="TIME",
+        help="instead of drawing a dial, work out which way the wall really faces "
+        "from a dial that hangs on it: the bearing that dial was laid out for with "
+        "--wall, the time its shadow read on the numbers, before the minutes of "
+        "the sheet's table are added, and the time on your watch just then with "
+        "--at, e.g. --wall 225 --showed 15:32 --at 6 December 15:30",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--at",
@@ -242,13 +318,15 @@ def main(argv: list[str] | None = None) -> None:
         metavar=("DATE", "TIME"),
         help="instead of the sheet, draw the dial with the gnomon's shadow on it at "
         "that time on your watch, e.g. --at 21 June 17:00, and say what it reads; "
+        "with --measure-wall or --showed, the time the shadow was measured or read; "
         "needs --tz or --utc-offset",
     )
     mode.add_argument(
         "--aim",
         action="store_true",
         help="instead of drawing the dial, list watch times for today and the mark "
-        "the shadow should lie on at each; needs --tz",
+        "the shadow should lie on at each, to turn a flat dial the right way or "
+        "to check a wall dial; needs --tz",
     )
     parser.add_argument("--name", help="title for the sheet, e.g. the place name")
     parser.add_argument(
@@ -261,14 +339,41 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
+    if hasattr(sys.stdout, "reconfigure"):
+        # The preview uses braille characters and the notes degree signs, which
+        # some locales cannot encode.
+        sys.stdout.reconfigure(errors="replace")
+    size = shutil.get_terminal_size()
     try:
         utc_offset, summer_hours = args.utc_offset, None
         if args.tz:
             utc_offset, summer_hours = zone_offsets(args.tz)
-        dial = make_dial(args.latitude, args.longitude, utc_offset, summer_hours)
+        watch = None
+        if args.at:
+            if utc_offset is None:
+                parser.error("--at needs --tz or --utc-offset, to know what your watch says")
+            clock = ZoneInfo(args.tz) if args.tz else timezone(timedelta(hours=utc_offset))
+            watch = watch_time(" ".join(args.at), clock)
+        found = None
+        if args.showed is not None and args.wall is None:
+            parser.error("--showed needs --wall, the bearing its dial was laid out for")
+        if args.showed is not None and watch is None:
+            parser.error("--showed needs --at, to know when the dial showed that")
+        if args.measure_wall:
+            if watch is None:
+                parser.error("--measure-wall needs --at, to know when the shadow was measured")
+            found = measure_report(args.latitude, args.longitude, watch, *args.measure_wall)
+        else:
+            dial = make_dial(args.latitude, args.longitude, utc_offset, summer_hours, args.wall)
+            if args.showed is not None:
+                found = reading_report(dial, watch, args.showed)
     except ValueError as error:
         parser.error(str(error))
 
+    if found:
+        wrapped = [part for sentence in found for part in textwrap.wrap(sentence, size.columns)]
+        print("\n".join(wrapped))
+        return
     if args.aim:
         if not args.tz:
             parser.error("--aim needs --tz, to know what your watch says")
@@ -277,14 +382,8 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     output, moment = args.output, None
-    if args.at:
-        if utc_offset is None:
-            parser.error("--at needs --tz or --utc-offset, to know what your watch says")
-        clock = ZoneInfo(args.tz) if args.tz else timezone(timedelta(hours=utc_offset))
-        try:
-            moment = look(dial, watch_time(" ".join(args.at), clock))
-        except ValueError as error:
-            parser.error(str(error))
+    if watch:
+        moment = look(dial, watch)
         # Never over the sheet itself: a printed shadow would spoil the dial.
         output = output.with_name(f"{output.stem}-shadow{output.suffix}")
         svg = to_svg(*picture(dial, moment, args.name))
@@ -295,10 +394,6 @@ def main(argv: list[str] | None = None) -> None:
     except OSError as error:
         sys.exit(f"gnomon: cannot write {output}: {error.strerror}")
 
-    if hasattr(sys.stdout, "reconfigure"):
-        # The preview uses braille characters, which some locales cannot encode.
-        sys.stdout.reconfigure(errors="replace")
-    size = shutil.get_terminal_size()
     if moment:
         lines = moment_report(dial, args.name, moment, output, size.columns, size.lines)
     else:

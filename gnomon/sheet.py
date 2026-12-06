@@ -12,18 +12,26 @@ import math
 import textwrap
 from dataclasses import dataclass
 from datetime import date
+from functools import lru_cache
 from xml.sax.saxutils import escape
 
-from .dial import Dial, equation_of_time
+from .dial import Dial, compass_point, equation_of_time
 
 PAGE_WIDTH, PAGE_HEIGHT = 210, 297
 
-CX, CY = 105, 111  # dial centre
+CX, CY = 105, 111  # centre of a flat dial
 R_OUTER = 87
 RING = 11.5  # width of a ring of numerals; the hour lines end at the innermost ring
 NUMERAL_SIZE = 6
 R_HUB = 6  # hour lines start here so they don't merge into a blot
 ARROW = 9
+
+# A wall dial's face is a frame, not a circle: left, top, right and bottom of its outer
+# edge. It fills the sheet between the title and the notes, as wide as the round dial.
+FRAME = (CX - R_OUTER, 33, CX + R_OUTER, CY + R_OUTER + 1)
+FRAME_MARGIN = 10  # the centre of a wall dial stays this far inside the numerals
+MIN_LINE = 30  # and so far from them that no hour line is shorter than this
+LINE_GAP = 1.5  # a wall dial's half and quarter hour lines start where they are this far apart
 
 GNOMON_MAX_BASE = 55
 GNOMON_MAX_HEIGHT = 64
@@ -82,12 +90,23 @@ class Text:
     size: float
     anchor: str = "middle"  # or "start"
     bold: bool = False
+    yields: bool = False  # in the terminal preview, makes room rather than touch other text
 
 
 def format_place(dial: Dial) -> str:
     ns = "N" if dial.latitude >= 0 else "S"
     ew = "E" if dial.longitude >= 0 else "W"
     return f"{abs(dial.latitude):.2f}° {ns}, {abs(dial.longitude):.2f}° {ew}"
+
+
+def format_wall(dial: Dial) -> str:
+    return f"wall facing {dial.wall:g}° ({compass_point(dial.wall)})"
+
+
+def format_site(dial: Dial) -> str:
+    """The place, and the wall if the dial is for one."""
+    place = format_place(dial)
+    return place if dial.wall is None else f"{place}, {format_wall(dial)}"
 
 
 def format_offset(hours: float) -> str:
@@ -102,14 +121,22 @@ def format_signed(value: int) -> str:
 def ring_shifts(dial: Dial) -> list[float]:
     """Hours each ring of numerals adds to the dial's clock, innermost ring first.
 
-    A zone with summer time gets a second ring for it. It is the inner one
-    because the summer sun is high and its shadows are short.
+    A zone with summer time gets a second ring for it. On a flat dial it is the
+    inner one, because the summer sun is high and its shadows are short. On a
+    wall it is the outer one: there the high summer sun rakes down the wall and
+    its shadows are the long ones.
     """
     summer = dial.summer_hours
     # Numerals can only sit on the quarter-hour marks.
     if dial.utc_offset is not None and summer and summer * 4 % 1 == 0:
-        return [summer, 0]
+        return [summer, 0] if dial.wall is None else [0, summer]
     return [0]
+
+
+def ring_name(dial: Dial, shift: float) -> str:
+    """What to call the ring that adds `shift` hours, on a dial with two rings of numerals."""
+    place = "outer" if ring_shifts(dial).index(shift) else "inner"
+    return f"bold {place}" if shift else place
 
 
 def reading_note(dial: Dial) -> str:
@@ -117,9 +144,13 @@ def reading_note(dial: Dial) -> str:
     if dial.utc_offset is None:
         return "Reads local solar time, not clock time."
     winter = format_offset(dial.utc_offset)
-    if len(ring_shifts(dial)) > 1:
+    rings = ring_shifts(dial)
+    if len(rings) > 1:
         summer = format_offset(dial.utc_offset + dial.summer_hours)
-        return f"Inner numbers show summer time ({summer}), outer numbers winter time ({winter})."
+        inner, outer = (
+            f"summer time ({summer})" if shift else f"winter time ({winter})" for shift in rings
+        )
+        return f"Inner numbers show {inner}, outer numbers {outer}."
     note = f"Reads clock time for {winter}."
     if dial.summer_hours is None:
         note += " Add the extra hour when summer time is in force."
@@ -154,12 +185,21 @@ def _polar(r: float, angle: float) -> tuple[float, float]:
     return CX + r * math.sin(a), CY - r * math.cos(a)
 
 
+def gnomon_foot(dial: Dial) -> tuple[float, float]:
+    """Where the gnomon's upright side meets the plate, in mm right of and above the dial centre."""
+    base, _ = gnomon_size(dial)
+    line = math.radians(dial.gnomon_line)
+    return base * math.sin(line), base * math.cos(line)
+
+
 def inner_radius(dial: Dial) -> float:
     """Radius of the innermost ring of numerals, where the hour lines end."""
     return R_OUTER - RING * len(ring_shifts(dial))
 
 
 def _numerals(dial: Dial) -> list[Text]:
+    if dial.wall is not None:
+        return _wall_numerals(dial)
     inner = inner_radius(dial)
     angles = sorted(mark.angle for mark in dial.hour_marks)
     gap = math.radians(min(b - a for a, b in zip(angles, angles[1:])))
@@ -178,14 +218,20 @@ def _numerals(dial: Dial) -> list[Text]:
 def face_box(dial: Dial) -> tuple[float, float, float, float]:
     """Region of the page the dial face uses: left, top, right, bottom.
 
-    It stops just below the lowest numeral, leaving out the empty part of the rings.
+    A flat dial's stops just below the lowest numeral, leaving out the empty
+    part of the rings. A wall dial's is its frame and the arrow above it.
     """
+    if dial.wall is not None:
+        left, top, right, bottom = FRAME
+        return left - 2, top - ARROW - 2, right + 2, bottom + 2
     lowest = max(numeral.y for numeral in _numerals(dial))
     bottom = max(lowest, CY) + RING / 2 + 2  # down to the edge of that numeral's ring
     return CX - R_OUTER - 2, CY - R_OUTER - ARROW - 2, CX + R_OUTER + 2, bottom
 
 
 def face_shapes(dial: Dial) -> list:
+    if dial.wall is not None:
+        return _wall_face_shapes(dial)
     rings = len(ring_shifts(dial))
     inner = inner_radius(dial)
     shapes: list = [Circle(CX, CY, R_OUTER, 0.5), Circle(CX, CY, 0.8, filled=True)]
@@ -205,14 +251,212 @@ def face_shapes(dial: Dial) -> list:
     shapes += [
         Line(CX, CY, CX, CY - base, 1.2),
         Line(CX, CY - base, CX, CY - inner, 0.2, dashed=True),
-        Polygon(
-            (
-                (CX, CY - R_OUTER - ARROW),
-                (CX - 3, CY - R_OUTER - 2),
-                (CX + 3, CY - R_OUTER - 2),
-            )
-        ),
+        _arrow(CY - R_OUTER),
         Text(CX + 5, CY - R_OUTER - 5, f"true {dial.pole}", 4, anchor="start"),
+    ]
+    return shapes
+
+
+def _arrow(top: float) -> Polygon:
+    """The arrow that stands on top of a dial face."""
+    return Polygon(((CX, top - ARROW), (CX - 3, top - 2), (CX + 3, top - 2)))
+
+
+@lru_cache(maxsize=512)
+def _heading(angle: float) -> tuple[float, float]:
+    """How far to the right and how far down the page a step goes, in a direction
+    measured as the marks are."""
+    return math.sin(math.radians(angle)), -math.cos(math.radians(angle))
+
+
+def _from(centre: tuple[float, float], r: float, angle: float) -> tuple[float, float]:
+    """The point `r` mm from `centre`, in a direction measured as the marks are."""
+    across, down = _heading(angle)
+    return centre[0] + r * across, centre[1] + r * down
+
+
+def _reach(x: float, y: float, across: float, down: float, inset: float) -> float:
+    """How far it is from a point inside the frame of a wall dial, by steps of
+    `across` and `down`, to the frame drawn `inset` mm further in."""
+    left, top, right, bottom = FRAME
+    sideways = upright = math.inf
+    if across:
+        sideways = ((right - inset if across > 0 else left + inset) - x) / across
+    if down:
+        upright = ((bottom - inset if down > 0 else top + inset) - y) / down
+    return min(sideways, upright)
+
+
+def _to_frame(centre: tuple[float, float], angle: float, inset: float) -> float:
+    return _reach(*centre, *_heading(angle), inset)
+
+
+def _numeral_spots(dial: Dial, centre: tuple[float, float]) -> list[dict[float, tuple[float, float]]]:
+    """Where the numerals of a wall dial go when its centre is at `centre`: for each
+    band of the frame, innermost first, the place of each hour by the hour it shows.
+
+    Each is in the middle of its band, where its hour line would cross if it ran on.
+    """
+    rings = ring_shifts(dial)
+    spots = []
+    for ring, shift in enumerate(rings):
+        inset = RING * (len(rings) - ring - 0.5)
+        spots.append({})
+        for mark in dial.marks:
+            if (mark.time + shift) % 1 == 0:
+                reach = _to_frame(centre, mark.angle, inset)
+                spots[ring][(mark.time + shift) % 24] = _from(centre, reach, mark.angle)
+    return spots
+
+
+def _numeral_gaps(spots: list[dict[float, tuple[float, float]]]) -> list[float]:
+    """The distances between the numerals of hours that follow one another, least first."""
+    return sorted(
+        math.dist(band[hour], band[(hour + 1) % 24])
+        for band in spots
+        for hour in band
+        if (hour + 1) % 24 in band
+    )
+
+
+@lru_cache(maxsize=8)
+def _wall_centre(dial: Dial) -> tuple[float, float]:
+    """Where on the sheet the centre of a wall dial goes.
+
+    The hour lines fan out from it to the frame. They are closest together
+    about the gnomon, and their numerals are furthest apart where the lines
+    are longest. So the centre goes where the two closest numerals are as far
+    apart as they can be, and then the next closest, and so on: toward the
+    side the gnomon leans away from.
+    """
+    left, top, right, bottom = FRAME
+    inset = RING * len(ring_shifts(dial))
+    base, _ = gnomon_size(dial)
+    headings = [_heading(mark.angle) for mark in dial.marks]
+    gnomon = _heading(dial.gnomon_line)
+    middle = ((left + right) / 2, (top + bottom) / 2)
+    # Places about 3 mm apart, out to the margin the centre keeps inside the numerals.
+    rooms = [side / 2 - inset - FRAME_MARGIN for side in (right - left, bottom - top)]
+    counts = [math.ceil(room / 3) for room in rooms]
+    best, best_score = middle, None
+    for x in (middle[0] + rooms[0] * i / counts[0] for i in range(-counts[0], counts[0] + 1)):
+        for y in (middle[1] + rooms[1] * j / counts[1] for j in range(-counts[1], counts[1] + 1)):
+            # The gnomon must stand inside the numerals, and no line be a stub.
+            if _reach(x, y, *gnomon, inset) < base + 3:
+                continue
+            if any(_reach(x, y, *heading, inset) < MIN_LINE for heading in headings):
+                continue
+            # Gaps are compared to a tenth of a millimetre, or rounding errors would
+            # choose between places that are equally good. Then the longest lines win.
+            score = (
+                [round(gap, 1) for gap in _numeral_gaps(_numeral_spots(dial, (x, y)))],
+                round(sum(_reach(x, y, *heading, inset) for heading in headings), 1),
+            )
+            if best_score is None or score > best_score:
+                best, best_score = (x, y), score
+    return best
+
+
+def face_centre(dial: Dial) -> tuple[float, float]:
+    """Where on the sheet the centre of the dial is."""
+    return (CX, CY) if dial.wall is None else _wall_centre(dial)
+
+
+def line_reach(dial: Dial, angle: float) -> float:
+    """How far from the centre the hour lines run, in a direction measured as the marks are."""
+    if dial.wall is None:
+        return inner_radius(dial)
+    return _to_frame(_wall_centre(dial), angle, RING * len(ring_shifts(dial)))
+
+
+def face_outline(dial: Dial) -> list[tuple[float, float, float]]:
+    """The straight sides that bound the dial face, a circle being one of many short
+    sides: for each, the direction that points out across it, as its parts to the
+    right and upward, and how far from the dial centre the side is that way."""
+    if dial.wall is None:
+        turns = [2 * math.pi * side / 180 for side in range(180)]
+        return [(math.cos(a), math.sin(a), R_OUTER) for a in turns]
+    x, y = _wall_centre(dial)
+    left, top, right, bottom = FRAME
+    return [(1, 0, right - x), (-1, 0, x - left), (0, 1, y - top), (0, -1, bottom - y)]
+
+
+def _wall_numerals(dial: Dial) -> list[Text]:
+    spots = _numeral_spots(dial, _wall_centre(dial))
+    # Two numerals may sit corner to corner, so they keep further apart than the
+    # 1.1 em of their width.
+    closest = min(_numeral_gaps(spots), default=math.inf)
+    size = round(min(NUMERAL_SIZE, closest / 1.6), 1)
+    shifts = ring_shifts(dial)
+    # Along the sides of the frame the two bands' numerals are side by side, and in a
+    # small terminal they would touch. The outer band goes first so that the inner
+    # one, which has the room, is the one to give way.
+    return [
+        Text(x, y, str(int(hour)), size, bold=shifts[ring] != 0, yields=True)
+        for ring, band in reversed(list(enumerate(spots)))
+        for hour, (x, y) in band.items()
+    ]
+
+
+def _line_start(dial: Dial, per_hour: int) -> float:
+    """How far from the centre of a wall dial the lines for every `per_hour`th part of
+    an hour can start without running into one another."""
+    angles = sorted(mark.angle for mark in dial.marks if mark.time * per_hour % 1 == 0)
+    gaps = [b - a for a, b in zip(angles, angles[1:] + [angles[0] + 360])]
+    return LINE_GAP / math.radians(min(gaps))
+
+
+def _wall_face_shapes(dial: Dial) -> list:
+    left, top, right, bottom = FRAME
+    centre = _wall_centre(dial)
+    shifts = ring_shifts(dial)
+    rings = len(shifts)
+    shapes: list = [Circle(*centre, 0.8, filled=True)]
+    for band in range(rings + 1):
+        inset = band * RING
+        corners = [(left + inset, top + inset), (right - inset, top + inset)]
+        corners += [(right - inset, bottom - inset), (left + inset, bottom - inset)]
+        for start, end in zip(corners, corners[1:] + corners[:1]):
+            shapes.append(Line(*start, *end, 0.5 if band == 0 else 0.3, fine=0 < band < rings))
+
+    # A winter shadow is far shorter than the hour lines, so the half and quarter hours
+    # are whole lines too, not ticks at the frame: the shadow is read where it ends.
+    starts = {0: R_HUB, 2: _line_start(dial, 2), 1: _line_start(dial, 4), 3: _line_start(dial, 4)}
+    shortest = {0: 0, 2: 12, 1: 5, 3: 5}
+    for mark in dial.marks:
+        quarter = round(mark.time * 4) % 4
+        reach = _to_frame(centre, mark.angle, rings * RING)
+        start = max(R_HUB, min(starts[quarter], reach - shortest[quarter]))
+        ends = (*_from(centre, start, mark.angle), *_from(centre, reach, mark.angle))
+        shapes.append(Line(*ends, {0: 0.45, 2: 0.25}.get(quarter, 0.15), fine=quarter != 0))
+    numerals = _wall_numerals(dial)
+    shapes += numerals
+
+    # Name the bands along the top or the foot of the frame, where the numerals leave room.
+    if rings > 1:
+        places = [
+            (left + part * (right - left), level)
+            for level in (top, bottom)
+            for part in (0.5, 0.25, 0.75)
+        ]
+        for x, level in places:
+            heights = [
+                level + (1 if level == top else -1) * (rings - ring - 0.5) * RING
+                for ring in range(rings)
+            ]
+            if all(abs(n.x - x) > 16 or min(abs(n.y - y) for y in heights) > 6 for n in numerals):
+                for shift, y in zip(shifts, heights):
+                    shapes.append(Text(x, y, "summer time" if shift else "winter time", 3.2))
+                break
+
+    foot_x, foot_y = gnomon_foot(dial)
+    foot = (centre[0] + foot_x, centre[1] - foot_y)
+    end = _from(centre, _to_frame(centre, dial.gnomon_line, rings * RING), dial.gnomon_line)
+    shapes += [
+        Line(*centre, *foot, 1.2),
+        Line(*foot, *end, 0.2, dashed=True),
+        _arrow(top),
+        Text(CX + 5, top - 5, "up", 4, anchor="start"),
     ]
     return shapes
 
@@ -282,20 +526,35 @@ def table_shapes(dial: Dial, x: float, y: float) -> list:
 
 
 def notes_shapes(dial: Dial, name: str | None) -> list:
-    title = name or "Horizontal sundial"
+    on_wall = dial.wall is not None
+    title = name or ("Wall sundial" if on_wall else "Horizontal sundial")
     # Bold capitals and lower case average about 0.6 em; a long title shrinks to stay clear.
     size = min(5, round(TITLE_ROOM / (0.6 * len(title)), 1))
-    shapes: list = [
-        Text(TITLE_X, TITLE_Y, title, size, anchor="start", bold=True),
-        Text(TITLE_X, TITLE_Y + 6.5, format_place(dial), 3.2, anchor="start"),
-    ]
+    # Under the title, the longer line comes first: lower down, the dial leaves less room.
+    under = [format_place(dial)]
+    if on_wall:
+        under.insert(0, format_wall(dial).capitalize())
+    shapes: list = [Text(TITLE_X, TITLE_Y, title, size, anchor="start", bold=True)]
+    for row, line in enumerate(under):
+        shapes.append(Text(TITLE_X, TITLE_Y + 6.5 + 4.5 * row, line, 3.2, anchor="start"))
+    if on_wall:
+        setting = (
+            "Hang the dial flat on the wall with its arrow at the top and "
+            "the sides of its frame along a plumb line."
+        )
+        standing = "square"
+    else:
+        setting = (
+            f"Set the dial level with the arrow pointing true {dial.pole}. "
+            "To aim it with your watch, run gnomon again with --aim."
+        )
+        standing = "upright"
     x, y = NOTES_X, NOTES_Y
     paragraphs = [
         reading_note(dial),
-        f"Set the dial level with the arrow pointing true {dial.pole}. "
-        "To aim it with your watch, run gnomon again with --aim.",
+        setting,
         "Back the gnomon with stiff card, cut it out, fold the tab and "
-        "glue it upright on the thick line, dot on the centre.",
+        f"glue it {standing} on the thick line, dot on the centre.",
         "Minutes to add to the reading, by month and day:",
     ]
     for paragraph in paragraphs:

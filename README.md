@@ -1,10 +1,10 @@
 # gnomon
 
-Lays out a flat (horizontal) sundial for a place on Earth. It shows the dial
-in the terminal and writes an A4 SVG sheet with the dial face, a gnomon to cut
-out, and the adjustments needed to turn a reading into clock time. It can also
-show where the shadow will fall at a moment you name, to check the dial before
-you make it.
+Lays out a paper sundial for a place on Earth, to lie flat (a horizontal dial)
+or to hang on a wall. It shows the dial in the terminal and writes an A4 SVG
+sheet with the dial face, a gnomon to cut out, and the adjustments needed to
+turn a reading into clock time. It can also show where the shadow will fall at
+a moment you name, to check the dial before you make it.
 
 It needs only Python 3.9 or newer; nothing to install.
 
@@ -60,6 +60,8 @@ minute of your watch. The table is worked out from that same sun, so here
 behind it. What it cannot check is your handiwork: the dial must be level,
 aimed, and the gnomon upright.
 
+When the sun is down, or behind the wall of a wall dial, it says so.
+
 ## Making it
 
 1. Print the SVG (any browser opens it). Scaling to fit the page is harmless,
@@ -81,6 +83,95 @@ numbers in use for the season. With the dial level in the sun, wait for one of
 the times and turn the dial until the shadow lies on that mark. It draws
 nothing and writes no file, and it relies on this computer's clock being right.
 
+## A dial for a wall
+
+Where a sill loses the sun, a wall may keep it. Add `--wall` with the way the
+wall faces and the sheet is for a dial that hangs flat against that wall:
+
+```
+python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon --wall 225 -o lisbon-wall.svg
+```
+
+The way a wall faces is the compass bearing of a line pointing straight out of
+it, in degrees clockwise from true north: 225 for a wall that faces south-west.
+A compass point such as `SW` or `south-west` works too, for a first look.
+
+The sheet is made and read like the flat one, and `--at` checks it in the same
+way. What differs:
+
+- The face is a frame, not a circle, with the numbers round its edge. On a
+  wall the hours crowd together about the gnomon, so the centre is set off
+  toward a corner, where those hours get the longest lines and their numbers
+  the most room. For a wall that faces south-west it is near the top left, and
+  the afternoon hours fan out across the sheet.
+- The half and quarter hours are whole lines too, starting further from the
+  centre than the hour lines. A winter shadow ends well short of the numbers:
+  read its edge where it ends, and follow the lines beside it out to the frame.
+- The arrow points straight up, not north. Hang the dial flat on the wall with
+  the arrow at the top and a plumb line (a thread with a weight on it) lying
+  along one side of the frame.
+- The thick line for the gnomon slants, and the gnomon is glued along it
+  standing straight out from the dial, dot on the centre as before.
+- Summer time is the bold outer ring of numbers and winter time the inner one,
+  the other way round from the flat dial. A high summer sun rakes down a wall
+  and throws long shadows on it; the low winter sun meets it squarely and
+  throws short ones.
+- There are lines only for the hours when the sun can be in front of the wall.
+
+### Finding which way the wall faces
+
+A wall cannot be turned to suit its dial, so the dial is laid out to suit the
+wall, and it is only as good as the bearing you give: each degree out costs a
+few minutes, more at some hours than others. "Roughly south-west" is not near
+enough. The sun and a box will measure it:
+
+1. Stand a box (a shoe box will do) on something level, with one face flat
+   against the wall, while the sun is on the wall.
+2. Beside the box its shadow on the wall ends in an upright edge. Measure how
+   far the box stands out from the wall, and how far that edge is from the
+   side of the box, both in the same unit. Note which side of the box the
+   shadow is on as you face the wall, and the time on your watch to the minute.
+3. Give `--measure-wall` the two lengths and the side, and `--at` the time:
+
+```
+python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --measure-wall 120 85 left --at 6 December 14:30
+```
+
+It prints the bearing to give `--wall`. Measure again at another time of day
+before you print: the two answers should agree to within a degree.
+
+Once the dial hangs, `--aim` (with the same `--wall`) lists watch times for
+today and the mark the shadow should lie on at each. Here it is a check: if
+the shadow is off the marks, the dial is not plumb or the bearing is wrong.
+
+### Letting the dial measure the wall
+
+A dial that hangs plumb and still reads wrong has measured its wall: how far
+out it is at a known moment says which way the wall really faces. Read the
+time at the edge of the shadow on the ring of numbers in use, before adding
+the minutes from the sheet's table, and note the time on your watch. Then give
+`--wall` the bearing that dial was laid out for, `--showed` the time it
+showed and `--at` the time on your watch:
+
+```
+python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --wall 225 --showed 15:32 --at 6 December 15:30
+```
+
+It says what the dial would have shown on the wall it was laid out for, how
+far out it was, and the bearing to give `--wall` for the next dial. It also
+says how far a minute's slip in the reading moves that bearing: about a third
+of a degree for a low winter sun, more for a high summer one, when the
+reading depends less on the wall.
+
+This blames the whole error on the bearing. A dial that hangs out of plumb,
+or a gnomon that leans, is out by minutes too, and passes for a wall that
+faces another way: on a south-west wall in Lisbon, each degree out of plumb
+passes for about half a degree of bearing in midwinter, one at the equinoxes
+and up to three in midsummer. So check the frame against a plumb line first,
+and prefer a winter reading. Reading the dial at two or three times of day
+guards against a slip in one of them (the answers should agree to within a
+degree), but it will not show up a dial that hangs slightly out of plumb.
+
 ## Taking it to another computer
 
 `--aim` reads the clock of the computer it runs on, so run it on the one you
@@ -98,8 +189,15 @@ python3 gnomon.pyz 38.72N 9.14W --tz Europe/Lisbon --aim
 
 ## Limits
 
-- Latitudes between 15 and 85 degrees, north or south. Nearer the equator the
-  midday lines of a flat dial crowd together.
+- A flat dial needs a latitude between 15 and 85 degrees, north or south.
+  Nearer the equator its midday lines crowd together.
+- A wall dial needs a wall that does not face too nearly due east or west,
+  where the gnomon would lie almost flat against it: in Lisbon, one facing
+  within 70 degrees of due north or south. Outside the range for your
+  latitude, gnomon says what the range is. Very near the equator a wall
+  facing squarely north or south is ruled out instead.
+- The wall must be upright, and a wall that faces away from the midday sun
+  gets only the early and late hours of summer.
 - The sheet is A4 only.
 
 ## Tests

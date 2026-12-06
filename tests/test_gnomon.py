@@ -2,11 +2,13 @@ import contextlib
 import io
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -14,8 +16,10 @@ from zoneinfo import ZoneInfo
 
 from bundle import bundle
 from gnomon.__main__ import (
+    bearing,
     coordinate,
     correction_note,
+    dial_time,
     main,
     moment_report,
     report,
@@ -32,19 +36,32 @@ from gnomon.dial import (
     sun_altitude,
     sun_coordinates,
 )
-from gnomon.shadow import describe, look, picture, read_marks, shadow_shapes, sun_direction
+from gnomon.shadow import (
+    describe,
+    look,
+    mark_angle,
+    picture,
+    read_marks,
+    shadow_shapes,
+    sun_direction,
+)
 from gnomon.sheet import (
     ARROW,
     CX,
     CY,
+    FRAME,
     MONTHS,
     R_OUTER,
+    Circle,
     Line,
     Polygon,
     Text,
     face_box,
+    face_centre,
     face_shapes,
+    gnomon_foot,
     gnomon_size,
+    line_reach,
     minutes_to_add,
     notes_shapes,
     reading_note,
@@ -53,10 +70,38 @@ from gnomon.sheet import (
     to_svg,
 )
 from gnomon.terminal import preview
+from gnomon.wall import measure_report, reading_report, wall_bearing, walls_showing
 
 
 def angles(dial):
     return {int(m.time): m.angle for m in dial.hour_marks}
+
+
+def turn(angle):
+    """An angle brought into -180..180, to compare directions either side of straight down."""
+    return (angle + 180) % 360 - 180
+
+
+def hung_angle(dial, when, wall):
+    """Where the shadow lies on a dial hung plumb on a wall facing `wall`, whichever
+    wall it was laid out for; None if the sun is not on that wall.
+
+    It is the shadow of the top of the gnomon as cut out for the dial, cast on
+    the wall it hangs on.
+    """
+    sun = sun_direction(when, dial.latitude, dial.longitude)
+    right, top, out = replace(dial, wall=wall % 360).on_plate(sun)
+    if sun[2] <= 0 or out <= 0:
+        return None
+    (foot_x, foot_y), (_, height) = gnomon_foot(dial), gnomon_size(dial)
+    return math.degrees(math.atan2(foot_x - height * right / out, foot_y - height * top / out))
+
+
+def hung_reading(dial, when, wall):
+    """What that shadow reads against the dial's marks, in minutes of the day, or None."""
+    angle = hung_angle(dial, when, wall)
+    time = None if angle is None else read_marks(dial, angle)
+    return None if time is None else time * 60
 
 
 class DialTest(unittest.TestCase):
@@ -98,6 +143,85 @@ class DialTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 make_dial(latitude, longitude)
 
+    def test_south_wall_matches_published_table_for_40_north(self):
+        # Standard vertical direct-south table for latitude 40 degrees: angles from the
+        # noon line, which hangs straight down from the centre.
+        dial = make_dial(40, -75, wall=180)
+        lines = angles(dial)
+        self.assertAlmostEqual(abs(lines[12]), 180)
+        for hours_after_noon, expected in [(1, 11.60), (2, 23.86), (3, 37.45), (4, 53.00), (5, 70.72)]:
+            # Someone facing the wall looks north, with the afternoon sun in the west on
+            # their left: afternoon shadows fall to the right of the noon line, morning
+            # ones to the left.
+            self.assertAlmostEqual(lines[12 + hours_after_noon], 180 - expected, places=2)
+            self.assertAlmostEqual(lines[12 - hours_after_noon], expected - 180, places=2)
+        # Such a wall is a level plate 90 degrees of latitude away.
+        self.assertAlmostEqual(dial.gnomon_angle, 50)
+        self.assertAlmostEqual(abs(dial.gnomon_line), 180)
+        for hour, angle in lines.items():
+            self.assertAlmostEqual(turn(angle - (180 - shadow_angle(50, 15 * (hour - 12)))), 0)
+
+    def test_declining_wall_matches_the_textbook_construction(self):
+        # For a wall turned d degrees west of south the textbooks give the gnomon's
+        # height above the wall, the slant of the line it stands on from the noon line,
+        # and each hour line's angle from that line, counting hour angles from the
+        # "difference of longitude".
+        lat, d = math.radians(38.72), math.radians(45)
+        dial = make_dial(38.72, -9.14, wall=225)
+        height = math.asin(math.cos(lat) * math.cos(d))
+        slant = math.degrees(math.atan(math.sin(d) / math.tan(lat)))
+        difference = math.degrees(math.atan(math.tan(d) / math.sin(lat)))
+        self.assertAlmostEqual(dial.gnomon_angle, 33.48, places=2)
+        self.assertAlmostEqual(dial.gnomon_angle, math.degrees(height))
+        # A wall turned toward the west has its gnomon among the afternoon hours,
+        # which are to the right of the noon line.
+        self.assertAlmostEqual(dial.gnomon_line, 180 - slant)
+        self.assertAlmostEqual(dial.gnomon_line, 138.59, places=2)
+        lines = angles(dial)
+        self.assertEqual(sorted(lines), list(range(9, 20)))
+        self.assertAlmostEqual(abs(lines[12]), 180)
+        for hour in range(10, 20):
+            hour_angle = math.radians(15 * (hour - 12) - difference)
+            from_gnomon = math.degrees(math.atan(math.sin(height) * math.tan(hour_angle)))
+            self.assertAlmostEqual(turn(lines[hour] - (dial.gnomon_line - from_gnomon)), 0)
+        # Hours run anticlockwise round the foot of the dial, as on any wall that sees the south.
+        for hour in range(9, 19):
+            self.assertLess(turn(lines[hour + 1] - lines[hour]), 0)
+
+    def test_wall_is_marked_only_for_hours_the_sun_can_light_it(self):
+        # In Lisbon the sun comes round to a south-west wall at about ten by the clock
+        # and stays until it sets. A north wall sees it early and late, in summer only.
+        self.assertEqual(sorted(angles(make_dial(38.72, -9.14, 0, wall=225))), list(range(10, 20)))
+        self.assertEqual(sorted(angles(make_dial(38.72, -9.14, 0, wall=0))), [6, 7, 8, 17, 18, 19])
+        # On a south wall the sun of six o'clock is on the horizon and edge-on, or behind.
+        self.assertEqual(sorted(angles(make_dial(40, -75, wall=180))), list(range(7, 18)))
+
+    def test_southern_wall_dial_mirrors_northern(self):
+        north, south = make_dial(35, 0, wall=200), make_dial(-35, 0, wall=340)
+        self.assertAlmostEqual(south.gnomon_angle, north.gnomon_angle)
+        self.assertAlmostEqual(south.gnomon_line, -north.gnomon_line)
+        self.assertEqual(sorted(angles(south)), sorted(angles(north)))
+        for hour, angle in angles(north).items():
+            self.assertAlmostEqual(turn(angles(south)[hour] + angle), 0)
+
+    def test_rejects_walls_that_leave_the_gnomon_too_flat_or_too_steep(self):
+        # In Lisbon a wall must face within 70 degrees of due north or south.
+        for wall in (110, 250, 290, 70):
+            self.assertGreaterEqual(make_dial(38.72, -9.14, wall=wall).gnomon_angle, 15)
+        for wall in (270, 255, 90, 285):
+            with self.assertRaisesRegex(ValueError, "within 70 degrees of due north or south"):
+                make_dial(38.72, -9.14, wall=wall)
+        with self.assertRaisesRegex(ValueError, "no wall this near the pole"):
+            make_dial(80, 0, wall=180)
+        with self.assertRaisesRegex(ValueError, "at least 5 degrees away from due north and south"):
+            make_dial(2, 100, wall=180)
+        with self.assertRaises(ValueError):
+            make_dial(95, 0, wall=180)
+        # A wall dial is not held to the latitudes of a flat one.
+        self.assertAlmostEqual(make_dial(2, 100, wall=150).gnomon_angle, 59.9, places=1)
+        # Bearings wrap round the compass.
+        self.assertEqual(make_dial(38.72, -9.14, wall=585).wall, 225)
+
     def test_sun_height_through_the_year(self):
         self.assertAlmostEqual(solar_declination(172), 23.44, delta=0.2)  # 21 June
         self.assertAlmostEqual(solar_declination(355), -23.44, delta=0.2)  # 21 December
@@ -121,6 +245,7 @@ class DialTest(unittest.TestCase):
 class SheetTest(unittest.TestCase):
     def setUp(self):
         self.dial = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1)
+        self.wall = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1, wall=225)
 
     def test_gnomon_template_has_the_latitude_angle_and_fits(self):
         for latitude in (15, 38.72, -52, 85):
@@ -128,6 +253,16 @@ class SheetTest(unittest.TestCase):
             self.assertAlmostEqual(math.degrees(math.atan2(height, base)), abs(latitude))
             self.assertLessEqual(base, 55)
             self.assertLessEqual(height, 64 + 1e-9)
+
+    def test_wall_gnomon_template_has_the_angle_the_wall_needs_and_fits(self):
+        for latitude, wall in [(38.72, 225), (38.72, 250), (2, 150), (-33.87, 20), (5, 5)]:
+            dial = make_dial(latitude, 0, wall=wall)
+            base, height = gnomon_size(dial)
+            self.assertAlmostEqual(math.degrees(math.atan2(height, base)), dial.gnomon_angle)
+            self.assertLessEqual(base, 55)
+            self.assertLessEqual(height, 64 + 1e-9)
+        label = [s.text for s in sheet_shapes(self.wall) if isinstance(s, Text) and "Gnomon" in s.text]
+        self.assertEqual(label, ["Gnomon: 33.5° at the dot"])
 
     def test_table_gives_whole_minutes_for_every_day(self):
         self.assertEqual(minutes_to_add(self.dial, date(2026, 12, 6)), -9)
@@ -210,6 +345,8 @@ class SheetTest(unittest.TestCase):
     def test_everything_on_the_sheet_keeps_inside_the_margins(self):
         long_name = "Lisbon, on the windowsill of the room that faces the river and the bridge"
         dials = [self.dial, make_dial(85, 0), make_dial(-15, 151.21, 10), make_dial(69.65, 18.96, 1, 1)]
+        dials += [self.wall, make_dial(38.72, -9.14, 0, 1, wall=0)]
+        dials += [make_dial(-33.87, 151.21, 10, 1, wall=337.5)]
         for dial in dials:
             for name in (None, "Lisbon", long_name):
                 for s in sheet_shapes(dial, name):
@@ -234,6 +371,16 @@ class SheetTest(unittest.TestCase):
             right, bottom = title.x + len(name) * title.size * 0.6, title.y + title.size / 2
             self.assertLess(right, CX - 3)  # the north arrow
             self.assertGreater(math.hypot(right - CX, bottom - CY), R_OUTER)
+
+    def test_wall_notes_take_no_more_room_than_the_flat_ones(self):
+        # The table of minutes under them has to end on the page.
+        def lowest(dial):
+            return max(s.y for s in notes_shapes(dial, None) if isinstance(s, Text))
+
+        walls = [self.wall, make_dial(38.72, -9.14, wall=225), make_dial(-33.87, 151.21, 10, wall=20)]
+        for wall in walls:
+            flat = make_dial(wall.latitude, wall.longitude, wall.utc_offset, wall.summer_hours)
+            self.assertEqual(lowest(wall), lowest(flat))
 
     def test_reading_note(self):
         self.assertEqual(reading_note(make_dial(40, -75)), "Reads local solar time, not clock time.")
@@ -322,6 +469,251 @@ class SheetTest(unittest.TestCase):
                 self.assertIn(str(hour), text)
 
 
+class WallFaceTest(unittest.TestCase):
+    """The face of a wall dial: a frame that the hour lines fan out across."""
+
+    def setUp(self):
+        self.wall = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1, wall=225)
+
+    def numerals(self, dial):
+        """Numerals on the face as {(text, bold): (x, y)}."""
+        return {
+            (s.text, s.bold): (s.x, s.y)
+            for s in face_shapes(dial)
+            if isinstance(s, Text) and s.text.isdigit()
+        }
+
+    def hour_lines(self, dial):
+        """The hour lines of a wall dial's face, in the order of its hour marks."""
+        return [s for s in face_shapes(dial) if isinstance(s, Line) and s.width == 0.45]
+
+    def bearing_from(self, centre, x, y):
+        return math.degrees(math.atan2(x - centre[0], centre[1] - y))
+
+    def test_sheet_names_the_wall_and_says_how_to_hang_the_dial(self):
+        dial = make_dial(38.72, -9.14, 0, 1, wall=221.3)
+        texts = [s for s in sheet_shapes(dial) if isinstance(s, Text)]
+        words = " ".join(s.text for s in texts)
+        self.assertIn("Wall sundial", words)
+        self.assertIn("Hang the dial flat on the wall with its arrow at the top", words)
+        self.assertIn("the sides of its frame along a plumb line.", words)
+        self.assertIn("glue it square on the thick line", words)
+        self.assertNotIn("level", words)
+        self.assertNotIn("true north", words)
+        # The wall and the place stand under the title, above the frame of the dial.
+        lines = ("Wall facing 221.3° (south-west)", "38.72° N, 9.14° W")
+        under = [s for s in texts if s.text in lines]
+        self.assertEqual(len(under), 2)
+        for line in under:
+            self.assertLess(line.y + line.size / 2, FRAME[1] - 2)
+        flat = sheet_shapes(make_dial(38.72, -9.14, 0, 1))
+        self.assertEqual(sum("wall" in s.text for s in flat if isinstance(s, Text)), 0)
+
+    def test_face_is_a_frame_with_an_arrow_for_up(self):
+        left, top, right, bottom = FRAME
+        self.assertEqual((left, right), (CX - R_OUTER, CX + R_OUTER))
+        shapes = face_shapes(self.wall)
+        words = [s.text for s in shapes if isinstance(s, Text) and not s.text.isdigit()]
+        self.assertEqual(words, ["winter time", "summer time", "up"])
+        arrow = next(s for s in shapes if isinstance(s, Polygon))
+        self.assertEqual(min(arrow.points, key=lambda point: point[1]), (CX, top - ARROW))
+        self.assertLess(max(y for _, y in arrow.points), top)
+        # The frame is the heaviest outline, with upright sides to hang the dial by, and
+        # a band inside it for each ring of numerals.
+        outline = [s for s in shapes if isinstance(s, Line) and s.width == 0.5]
+        self.assertEqual(len(outline), 4)
+        uprights = sorted(s.x1 for s in outline if s.x1 == s.x2)
+        self.assertEqual(uprights, [left, right])
+        for side in outline:
+            self.assertEqual(sorted({side.y1, side.y2} - {top, bottom}), [])
+        inner = [s for s in shapes if isinstance(s, Line) and s.width == 0.3 and s.x1 == s.x2]
+        self.assertEqual(sorted(s.x1 for s in inner), [left + 11.5, left + 23, right - 23, right - 11.5])
+        self.assertEqual(face_box(self.wall), (left - 2, top - ARROW - 2, right + 2, bottom + 2))
+        self.assertFalse(any(isinstance(s, Circle) and s.r > 1 for s in shapes))
+
+    def test_hour_lines_fan_out_from_the_centre_to_the_frame(self):
+        left, top, right, bottom = FRAME
+        centre = face_centre(self.wall)
+        lines = self.hour_lines(self.wall)
+        self.assertEqual(len(lines), len(self.wall.hour_marks))
+        lengths = {}
+        for line, mark in zip(lines, self.wall.hour_marks):
+            for x, y in ((line.x1, line.y1), (line.x2, line.y2)):
+                self.assertAlmostEqual(self.bearing_from(centre, x, y), mark.angle)
+            self.assertAlmostEqual(math.hypot(line.x1 - centre[0], line.y1 - centre[1]), 6)
+            # It ends on the innermost band, which has two bands of numerals outside it.
+            on_side = min(abs(line.x2 - (left + 23)), abs(line.x2 - (right - 23)))
+            on_foot = abs(line.y2 - (bottom - 23))
+            self.assertAlmostEqual(min(on_side, on_foot), 0)
+            self.assertTrue(left + 23 - 1e-9 <= line.x2 <= right - 23 + 1e-9)
+            self.assertTrue(top + 23 - 1e-9 <= line.y2 <= bottom - 23 + 1e-9)
+            lengths[int(mark.time)] = math.hypot(line.x2 - line.x1, line.y2 - line.y1)
+        # The centre is up in the corner the gnomon leans away from, so that the hours
+        # about the gnomon, which lie closest together, have the longest lines.
+        self.assertLess(centre[0], CX - 20)
+        self.assertLess(centre[1], top + 23 + 15)
+        self.assertEqual(max(lengths, key=lengths.get), 16)
+        self.assertGreater(min(lengths[hour] for hour in range(13, 20)), 90)
+        self.assertGreater(min(lengths.values()), 30)
+
+    def test_gnomon_line_slants_from_the_centre_and_stays_inside_the_numerals(self):
+        left, top, right, bottom = FRAME
+        shapes = face_shapes(self.wall)
+        centre = face_centre(self.wall)
+        thick = next(s for s in shapes if isinstance(s, Line) and s.width == 1.2)
+        self.assertEqual((thick.x1, thick.y1), centre)
+        length = math.hypot(thick.x2 - centre[0], thick.y2 - centre[1])
+        self.assertAlmostEqual(length, gnomon_size(self.wall)[0])
+        self.assertAlmostEqual(self.bearing_from(centre, thick.x2, thick.y2), 138.59, places=2)
+        self.assertLess(thick.x2, right - 23)
+        self.assertLess(thick.y2, bottom - 23)
+        dot = next(s for s in shapes if isinstance(s, Circle))
+        self.assertEqual((dot.x, dot.y, dot.filled), (*centre, True))
+
+    def test_numerals_stand_in_their_bands_where_their_lines_point(self):
+        left, top, right, bottom = FRAME
+        centre = face_centre(self.wall)
+        numerals = self.numerals(self.wall)
+        self.assertEqual(len(numerals), 2 * 10)
+        for mark in self.wall.hour_marks:
+            hour = int(mark.time)
+            winter, summer = numerals[str(hour), False], numerals[str(hour + 1), True]
+            # Winter time is the inner band, summer time the bold outer one, and both
+            # numerals are where the hour line would pass if it ran on.
+            for (x, y), inset in ((winter, 17.25), (summer, 5.75)):
+                self.assertAlmostEqual(self.bearing_from(centre, x, y), mark.angle)
+                from_edge = min(x - left, right - x, y - top, bottom - y)
+                self.assertAlmostEqual(from_edge, inset)
+        self.assertEqual(
+            reading_note(self.wall),
+            "Inner numbers show winter time (UTC+0), outer numbers summer time (UTC+1).",
+        )
+        # The bands are named along the top, which the numerals of this wall leave empty.
+        labels = {s.text: s for s in face_shapes(self.wall) if isinstance(s, Text)}
+        self.assertAlmostEqual(labels["summer time"].y, top + 5.75)
+        self.assertAlmostEqual(labels["winter time"].y, top + 17.25)
+
+    def test_numerals_have_far_more_room_than_round_a_circle(self):
+        numerals = self.numerals(self.wall)
+        lines = angles(self.wall)
+        gaps = {
+            hour: math.dist(numerals[str(hour), False], numerals[str(hour + 1), False])
+            for hour in range(10, 19)
+        }
+        self.assertGreater(min(gaps.values()), 20)
+        # Round the flat dial's inner ring the 17 and 18, either side of the gnomon,
+        # would be a centimetre apart.
+        round_a_circle = math.radians(lines[17] - lines[18]) * (R_OUTER - 1.5 * 11.5)
+        self.assertAlmostEqual(round_a_circle, 10.6, places=1)
+        self.assertGreater(gaps[17], 2.3 * round_a_circle)
+        sizes = {s.size for s in face_shapes(self.wall) if isinstance(s, Text) and s.text.isdigit()}
+        self.assertEqual(sizes, {6})
+
+    def test_centre_goes_where_the_wall_needs_it(self):
+        left, top, right, bottom = FRAME
+        # Walls turned as far east as west of south are mirror images.
+        west, east = (face_centre(make_dial(38.72, 0, wall=wall)) for wall in (225, 135))
+        self.assertAlmostEqual(east[0] - CX, CX - west[0])
+        self.assertAlmostEqual(east[1], west[1])
+        self.assertGreater(east[0], CX + 20)
+        # A wall facing due south has its lines fall evenly either side of the centre,
+        # which is in the middle, as near the top as the margin lets it be.
+        south = face_centre(make_dial(38.72, 0, wall=180))
+        self.assertAlmostEqual(south[0], CX)
+        self.assertAlmostEqual(south[1], top + 11.5 + 10)
+        # A north wall's gnomon points straight up, and needs the room above the centre.
+        north = make_dial(38.72, -9.14, 0, 1, wall=0)
+        self.assertGreater(face_centre(north)[1], top + 23 + gnomon_size(north)[0])
+
+    def test_half_and_quarter_hour_lines_run_to_the_frame_from_where_they_have_room(self):
+        centre = face_centre(self.wall)
+        fine = [s for s in face_shapes(self.wall) if isinstance(s, Line) and s.width in (0.25, 0.15)]
+        others = [mark for mark in self.wall.marks if mark.time % 1]
+        self.assertEqual(len(fine), len(others))
+        starts = {}
+        for line, mark in zip(fine, others):
+            self.assertEqual(line.width, 0.25 if mark.time % 1 == 0.5 else 0.15)
+            self.assertTrue(line.fine)
+            for x, y in ((line.x1, line.y1), (line.x2, line.y2)):
+                self.assertAlmostEqual(self.bearing_from(centre, x, y), mark.angle)
+            starts[mark.time] = math.hypot(line.x1 - centre[0], line.y1 - centre[1])
+            self.assertGreater(math.hypot(line.x2 - line.x1, line.y2 - line.y1), 4.9)
+            self.assertGreater(math.hypot(line.x2 - centre[0], line.y2 - centre[1]), 30)
+        # Where each begins, the lines on either side of it are a millimetre and a half
+        # away at the nearest: half hours begin nearer the centre than quarters.
+        by_time = {mark.time: mark.angle for mark in self.wall.marks}
+        for time, start in starts.items():
+            step = 0.5 if time % 1 == 0.5 else 0.25
+            for neighbour in (time - step, time + step):
+                if neighbour in by_time:
+                    between = math.radians(abs(by_time[neighbour] - by_time[time]))
+                    apart = 2 * start * math.sin(between / 2)
+                    self.assertGreater(apart, 1.49, time)
+        self.assertLess(max(starts[t] for t in starts if t % 1 == 0.5), 25)
+        self.assertLess(max(starts[t] for t in starts if t % 1 != 0.5), 50)
+        self.assertGreater(min(starts[t] for t in starts if t % 1 != 0.5), 25)
+
+    def test_faces_all_round_the_compass_are_sound(self):
+        left, top, right, bottom = FRAME
+        dials = {}
+        for latitude in (-45, 5, 38.72, 66):
+            for wall in range(0, 360, 20):
+                with contextlib.suppress(ValueError):
+                    dials[latitude, wall] = make_dial(latitude, 3, 0, 1, wall=wall)
+        self.assertGreater(len(dials), 40)
+        dials[70, 40] = make_dial(70, 3, 0, 1, wall=40)  # lines close enough to need small numerals
+        sizes, named = set(), set()
+        for which, dial in dials.items():
+            shapes = face_shapes(dial)
+            centre = face_centre(dial)
+            texts = [s for s in shapes if isinstance(s, Text)]
+            numerals = [s for s in texts if s.text.isdigit()]
+            self.assertEqual(len(numerals), 2 * len(dial.hour_marks))
+            sizes.add(numerals[0].size)
+            named.update((s.x, s.y) for s in texts if s.text == "winter time")
+            for a in texts:
+                # Everything written is inside the frame, but for the word by the arrow.
+                if a.text != "up":
+                    width = 0.56 * a.size * len(a.text)
+                    self.assertGreater(a.x - width / 2, left, (which, a))
+                    self.assertLess(a.x + width / 2, right, (which, a))
+                    self.assertTrue(top < a.y - a.size / 2 and a.y + a.size / 2 < bottom, (which, a))
+                for b in texts:
+                    if a is not b and abs(a.y - b.y) < (a.size + b.size) / 2:
+                        # Digits are about 0.56 em wide, and letters less.
+                        widths = 0.56 * (a.size * len(a.text) + b.size * len(b.text)) / 2
+                        self.assertGreater(abs(a.x - b.x), widths, (which, a, b))
+            # No hour line is a stub, and the gnomon stands inside the numerals.
+            for line in self.hour_lines(dial):
+                self.assertGreater(math.hypot(line.x2 - line.x1, line.y2 - line.y1), 23.9, which)
+            thick = next(s for s in shapes if isinstance(s, Line) and s.width == 1.2)
+            self.assertEqual((thick.x1, thick.y1), centre)
+            self.assertTrue(left + 23 < thick.x2 < right - 23, which)
+            self.assertTrue(top + 23 < thick.y2 < bottom - 23, which)
+        # Among them are walls whose lines are close enough for smaller numerals, and
+        # walls with numerals along the top, where the bands are named somewhere else.
+        self.assertEqual(max(sizes), 6)
+        self.assertLess(min(sizes), 5)
+        self.assertGreater(len(named), 2)
+        self.assertIn((CX, top + 17.25), named)
+
+    def test_terminal_picture_keeps_the_two_bands_of_numerals_apart(self):
+        # In a small window the numerals of the two bands would touch along the sides.
+        lines = preview(face_shapes(self.wall), face_box(self.wall), 50, 16)
+        text = "\n".join(lines)
+        self.assertLessEqual(len(lines), 16)
+        self.assertIn("up", text)
+        self.assertIsNone(re.search(r"\d{3}", text), text)
+        for hour in range(10, 21):
+            self.assertIn(str(hour), text)
+        for line in lines:
+            for number in re.findall(r"\d+", line):
+                self.assertTrue(10 <= int(number) <= 20, line)
+        # Nothing on a flat dial gives way like that.
+        flat = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1)
+        self.assertFalse(any(s.yields for s in face_shapes(flat) if isinstance(s, Text)))
+
+
 class AimTest(unittest.TestCase):
     def setUp(self):
         try:
@@ -330,6 +722,7 @@ class AimTest(unittest.TestCase):
         except Exception:
             self.skipTest("no time zone database on this machine")
         self.dial = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1)
+        self.wall = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1, wall=225)
 
     def by_watch(self, dial, zone, day):
         return {f"{s.watch:%H:%M}": describe_mark(s) for s in sightings(dial, zone, day)}
@@ -361,6 +754,57 @@ class AimTest(unittest.TestCase):
                 # times are rounded to the minute, so it is within half a minute or so.
                 shown = read_marks(self.dial, look(self.dial, s.watch).angle)
                 self.assertAlmostEqual(shown * 60, s.mark_time * 60, delta=0.65, msg=s.watch)
+
+    def test_wall_sightings_wait_for_the_sun_to_come_round_to_the_wall(self):
+        # In December the sun is up at eight, but it reaches a south-west wall near ten.
+        times = self.by_watch(self.wall, self.lisbon, date(2026, 12, 6))
+        self.assertEqual(min(times), "09:51")
+        self.assertEqual(times["12:51"], "the 13 line")
+        self.assertEqual(max(times), "16:21")
+        # In July it is higher and further round before it clears the wall, and stays till evening.
+        times = self.by_watch(self.wall, self.lisbon, date(2026, 7, 1))
+        self.assertEqual(min(times), "13:34")
+        self.assertEqual(times["14:04"], "the 14 line")
+        self.assertEqual(max(times), "20:04")
+        for day in (date(2026, 12, 6), date(2026, 7, 1)):
+            for s in sightings(self.wall, self.lisbon, day):
+                moment = look(self.wall, s.watch)
+                self.assertGreater(moment.clearance, 4.5, s.watch)
+                self.assertGreater(moment.altitude, 4.5, s.watch)
+
+    def test_wall_shadow_really_lies_on_the_mark_at_the_watch_time(self):
+        seen = 0
+        for wall in (225, 141.5, 20):
+            dial = make_dial(38.72, -9.14, 0, 1, wall=wall)
+            for day in (date(2026, 2, 11), date(2026, 7, 1), date(2026, 11, 3), date(2026, 12, 7)):
+                for s in sightings(dial, self.lisbon, day):
+                    shown = read_marks(dial, look(dial, s.watch).angle)
+                    self.assertAlmostEqual(shown * 60, s.mark_time * 60, delta=0.65, msg=(wall, s.watch))
+                    seen += 1
+        self.assertGreater(seen, 100)
+
+    def test_wall_report_is_a_check_and_names_the_rings_the_other_way_round(self):
+        out = aim_report(self.wall, self.lisbon, datetime(2026, 12, 6, 12, 30, tzinfo=self.lisbon))
+        self.assertEqual(out[1], "Your watch is on winter time, so use the inner numbers.")
+        self.assertEqual(out[4], "  12:51   the 13 line")
+        text = " ".join(out)
+        self.assertIn("A wall cannot be turned, so this is a check.", text)
+        self.assertIn(
+            "the wall does not face 225°: --showed finds what it does face from the reading.", text
+        )
+        self.assertNotIn("turn the dial", text)
+        self.assertNotIn("level", text)
+        # The night the clocks change, with every kind of line in the list.
+        out = aim_report(self.wall, self.lisbon, datetime(2026, 3, 28, 17, 30, tzinfo=self.lisbon))
+        self.assertIn("  By now your watch is on summer time, so use the bold outer numbers:", out)
+        self.assertLessEqual(len(out), 23)
+        self.assertLessEqual(max(map(len, out)), 80)
+
+    def test_wall_report_when_the_sun_does_not_come_round(self):
+        north = make_dial(38.72, -9.14, 0, 1, wall=0)
+        out = aim_report(north, self.lisbon, datetime(2026, 12, 6, 10, 0, tzinfo=self.lisbon))
+        self.assertEqual(out[1], "The sun does not shine on the wall well enough today or tomorrow.")
+        self.assertGreater(len(sightings(north, self.lisbon, date(2026, 6, 21))), 4)
 
     def test_half_hour_summer_time_marks(self):
         dial = make_dial(-31.55, 159.08, utc_offset=10.5, summer_hours=0.5)
@@ -404,9 +848,13 @@ class ShadowTest(unittest.TestCase):
         except Exception:
             self.skipTest("no time zone database on this machine")
         self.dial = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1)
+        self.wall = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1, wall=225)
 
     def look(self, *when):
         return look(self.dial, datetime(*when, tzinfo=self.lisbon))
+
+    def look_at_wall(self, *when):
+        return look(self.wall, datetime(*when, tzinfo=self.lisbon))
 
     def test_sun_stands_where_the_almanacs_put_it(self):
         def utc(*when):
@@ -443,29 +891,173 @@ class ShadowTest(unittest.TestCase):
 
     def test_reading_the_cast_shadow_and_adding_the_table_gives_the_watch_time_all_year(self):
         places = [
-            (38.72, -9.14, "Europe/Lisbon"),
-            (-33.87, 151.21, "Australia/Sydney"),
-            (69.65, 18.96, "Europe/Oslo"),  # Tromsø: marks all the way round
-            (-31.55, 159.08, "Australia/Lord_Howe"),  # half-hour summer time
+            (38.72, -9.14, "Europe/Lisbon", None, 1600),
+            (-33.87, 151.21, "Australia/Sydney", None, 1600),
+            (69.65, 18.96, "Europe/Oslo", None, 1600),  # Tromsø: marks all the way round
+            (-31.55, 159.08, "Australia/Lord_Howe", None, 1600),  # half-hour summer time
+            # Walls: toward the afternoon sun, the morning sun, away from the midday
+            # sun, and toward it from the southern hemisphere.
+            (38.72, -9.14, "Europe/Lisbon", 225, 800),
+            (38.72, -9.14, "Europe/Lisbon", 112.5, 800),
+            (38.72, -9.14, "Europe/Lisbon", 340, 150),
+            (-33.87, 151.21, "Australia/Sydney", 20, 800),
+            (69.65, 18.96, "Europe/Oslo", 181, 800),
         ]
-        for latitude, longitude, name in places:
+        for latitude, longitude, name, wall, at_least in places:
             zone = ZoneInfo(name)
-            dial = make_dial(latitude, longitude, *zone_offsets(name))
+            dial = make_dial(latitude, longitude, *zone_offsets(name), wall)
             when, read = datetime(2026, 1, 1, tzinfo=timezone.utc), 0
             while when.year < 2030:
                 watch = when.astimezone(zone)
                 moment = look(dial, watch)
-                if moment.altitude > 5:
+                if min(moment.altitude, moment.clearance) > 5:
                     shown = read_marks(dial, moment.angle) + watch.utcoffset().total_seconds() / 3600
                     behind = watch.hour * 60 + watch.minute - (shown - dial.utc_offset) * 60
                     behind = (behind + 720) % 1440 - 720
                     # Whole minutes on the sheet can do no better than half a minute; the rest
                     # is the sun's drift during the day and from one year to the next.
                     add = minutes_to_add(dial, watch.date())
-                    self.assertAlmostEqual(behind, add, delta=0.9, msg=(name, watch))
+                    self.assertAlmostEqual(behind, add, delta=0.9, msg=(name, wall, watch))
                     read += 1
                 when += timedelta(hours=7, minutes=13)
-            self.assertGreater(read, 1600)
+            self.assertGreater(read, at_least, (name, wall))
+
+    def test_wall_shadow_falls_away_from_the_sun(self):
+        # Facing a south-west wall you look north-east, with the west on your left. On a
+        # June afternoon the sun is high in the west: the shadow of the gnomon's top is
+        # thrown to the right of the gnomon and far down the wall.
+        base, height = gnomon_size(self.wall)
+        foot_x = base * math.sin(math.radians(self.wall.gnomon_line))
+        foot_y = base * math.cos(math.radians(self.wall.gnomon_line))
+        self.assertGreater(foot_x, 30)
+        self.assertLess(foot_y, -30)
+        afternoon = self.look_at_wall(2026, 6, 21, 17, 0)
+        self.assertGreater(afternoon.tip[0], foot_x + 20)
+        self.assertLess(afternoon.tip[1], foot_y - 20)
+        # Late on a winter morning the sun is low in the south, on the right: the shadow
+        # is thrown to the left, and less far down.
+        morning = self.look_at_wall(2026, 12, 21, 11, 30)
+        self.assertLess(morning.tip[0], foot_x - 20)
+        self.assertLess(morning.tip[1], foot_y)
+        self.assertGreater(morning.tip[1], afternoon.tip[1])
+        for moment in (afternoon, morning):
+            # The sun stands over the wall by its altitude and how far round from
+            # square-on it is, and the shadow of the top is thrown from its foot to match.
+            alt, round_from_wall = math.radians(moment.altitude), math.radians(moment.bearing - 225)
+            self.assertAlmostEqual(
+                math.sin(math.radians(moment.clearance)), math.cos(alt) * math.cos(round_from_wall)
+            )
+            thrown = math.hypot(moment.tip[0] - foot_x, moment.tip[1] - foot_y)
+            self.assertAlmostEqual(thrown, height / math.tan(math.radians(moment.clearance)))
+            # It goes down the wall by the sun's altitude and sideways by its bearing alone.
+            self.assertAlmostEqual(moment.tip[0] - foot_x, height * math.tan(round_from_wall))
+            self.assertAlmostEqual(
+                foot_y - moment.tip[1], height * math.tan(alt) / math.cos(round_from_wall)
+            )
+        # On a flat dial the height over the plate is the altitude.
+        flat = self.look(2026, 6, 21, 17, 0)
+        self.assertAlmostEqual(flat.clearance, flat.altitude)
+
+    def test_wall_shadows_are_short_in_winter_and_long_in_summer(self):
+        # Which is why winter time has the inner band of numerals on a wall dial.
+        quarter_lines_start = min(
+            math.hypot(s.x1 - face_centre(self.wall)[0], s.y1 - face_centre(self.wall)[1])
+            for s in face_shapes(self.wall)
+            if isinstance(s, Line) and s.width == 0.15
+        )
+        for hour in (12, 13, 14, 15, 16):
+            winter = self.look_at_wall(2026, 12, 21, hour, 0)
+            summer = self.look_at_wall(2026, 6, 21, hour + 1, 0)
+            self.assertGreater(math.hypot(*summer.tip), 1.5 * math.hypot(*winter.tip))
+            # The winter shadow ends far short of the numerals, but well among the
+            # quarter-hour lines, so it can still be read to the minute where it ends.
+            self.assertLess(math.hypot(*winter.tip), 0.7 * line_reach(self.wall, winter.angle))
+            self.assertGreater(math.hypot(*winter.tip), quarter_lines_start + 15)
+
+    def test_describes_the_sun_behind_or_grazing_the_wall(self):
+        out = describe(self.wall, self.look_at_wall(2026, 6, 21, 9, 0))
+        self.assertEqual(
+            out[1:],
+            [
+                "The sun is 30° up in the east (bearing 83°), behind the wall, "
+                "so there is no shadow to read."
+            ],
+        )
+        self.assertEqual(shadow_shapes(self.wall, self.look_at_wall(2026, 6, 21, 9, 0)), [])
+        out = describe(self.wall, self.look_at_wall(2026, 6, 21, 12, 40))
+        self.assertEqual(
+            out[1],
+            "The sun is 70° up in the south-east (bearing 137°). "
+            "It only grazes the wall, so the shadow is long and faint.",
+        )
+        self.assertIn("reads 12:38", out[2])
+        # A low sun that meets the wall squarely throws a faint shadow, but not a long one.
+        out = describe(self.wall, self.look_at_wall(2026, 12, 21, 16, 55))
+        self.assertEqual(
+            out[1],
+            "The sun is 3° up in the south-west (bearing 236°). That is low, so the shadow is faint.",
+        )
+        out = describe(self.wall, self.look_at_wall(2026, 6, 21, 22, 0))
+        self.assertEqual(
+            out[1:], ["The sun is down then, 10° below the horizon, so there is no shadow to read."]
+        )
+
+    def test_describes_a_wall_dial_by_its_own_rings(self):
+        self.assertEqual(
+            describe(self.wall, self.look_at_wall(2026, 6, 21, 17, 0)),
+            [
+                "Sunday 21 June 2026, 17:00 on your watch (summer time, UTC+1).",
+                "The sun is 45° up in the west (bearing 266°).",
+                "On the bold outer ring the shadow's edge reads 16:58, 2 min behind your watch.",
+                "The sheet's table says to add 2 min: 17:00, the same as your watch.",
+            ],
+        )
+        out = describe(self.wall, self.look_at_wall(2026, 12, 21, 14, 0))
+        self.assertEqual(
+            out[2], "On the inner ring the shadow's edge reads 14:02, 2 min ahead of your watch."
+        )
+
+    def test_wall_shadow_is_drawn_from_the_slanted_gnomon_line(self):
+        moment = self.look_at_wall(2026, 12, 21, 14, 0)
+        shadow, line = shadow_shapes(self.wall, moment)
+        thick = next(s for s in face_shapes(self.wall) if isinstance(s, Line) and s.width == 1.2)
+        centre_x, centre_y = face_centre(self.wall)
+        self.assertEqual(shadow.points[0], (centre_x, centre_y))
+        self.assertAlmostEqual(shadow.points[1][0], thick.x2)
+        self.assertAlmostEqual(shadow.points[1][1], thick.y2)
+        self.assertAlmostEqual(shadow.points[2][0], centre_x + moment.tip[0])
+        self.assertAlmostEqual(shadow.points[2][1], centre_y - moment.tip[1])
+        # A short winter shadow is carried on to where the hour lines end, at the numerals.
+        self.assertTrue(line.dashed)
+        self.assertEqual((line.x1, line.y1), shadow.points[2])
+        along = math.degrees(math.atan2(line.x2 - centre_x, centre_y - line.y2))
+        self.assertAlmostEqual(along, moment.angle)
+        self.assertAlmostEqual(line.y2, FRAME[3] - 23)
+        # A long one is cut off at the frame, where its edge still points the same way.
+        left, top, right, bottom = FRAME
+        grazing = self.look_at_wall(2026, 6, 21, 13, 30)
+        self.assertGreater(math.hypot(*grazing.tip), 200)
+        (long_shadow,) = shadow_shapes(self.wall, grazing)
+        self.assertGreater(len(long_shadow.points), 3)
+        for x, y in long_shadow.points:
+            self.assertTrue(left - 1e-9 <= x <= right + 1e-9 and top - 1e-9 <= y <= bottom + 1e-9)
+        on_frame = [(x, y) for x, y in long_shadow.points if abs(y - bottom) < 1e-9]
+        self.assertEqual(on_frame, list(long_shadow.points[2:]))
+        x, y = long_shadow.points[-1]  # where the edge that is read leaves the frame
+        along = math.degrees(math.atan2(x - centre_x, centre_y - y))
+        self.assertAlmostEqual(along, grazing.angle)
+        shapes, height = picture(self.wall, moment, "Lisbon")
+        texts = [s.text for s in shapes if isinstance(s, Text)]
+        self.assertIn("Lisbon — 38.72° N, 9.14° W, wall facing 225° (south-west)", texts)
+        # With a longer name the title, which now names the wall too, folds to stay on the page.
+        shapes, taller = picture(self.wall, moment, "Lisbon, the wall beside the balcony door")
+        title = [s for s in shapes if isinstance(s, Text) and s.bold and not s.text.isdigit()]
+        self.assertEqual(len(title), 2)
+        self.assertEqual(title[1].text, "wall facing 225° (south-west)")
+        for line in title:
+            self.assertLess(line.x + len(line.text) * line.size * 0.6, 200)
+        self.assertGreater(taller, height)
+        self.assertLess(max(s.y for s in shapes if isinstance(s, Text)), taller - 4)
 
     def test_shadow_outside_the_marks_reads_nothing(self):
         self.assertIsNone(read_marks(self.dial, 170))
@@ -601,6 +1193,240 @@ class ShadowTest(unittest.TestCase):
                 self.assertIn("Wrote dial-shadow.svg", "\n".join(out))
 
 
+class WallReadingTest(unittest.TestCase):
+    """Finding which way a wall faces from what a dial hanging on it showed."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.lisbon = ZoneInfo("Europe/Lisbon")
+        except Exception:
+            raise unittest.SkipTest("no time zone database on this machine")
+        cls.dial = make_dial(38.72, -9.14, 0, 1, wall=225)
+
+    def said(self, report):
+        """The bearing a report gives, and how far it says a minute in the reading moves it."""
+        text = " ".join(report)
+        facing = re.search(r"That puts the wall facing ([\d.]+)° \(", text)
+        move = re.search(r"A minute either way in the reading moves that by ([\d.]+)°", text)
+        return float(facing.group(1)), float(move.group(1))
+
+    def test_mark_angle_undoes_read_marks(self):
+        for dial in (self.dial, make_dial(38.72, -9.14, 0, 1), make_dial(-33.87, 151.21, 10, wall=20)):
+            for mark in dial.marks:
+                self.assertEqual(mark_angle(dial, mark.time), mark.angle)
+            for before, after in zip(dial.marks, dial.marks[1:]):
+                if after.time - before.time != 0.25:
+                    continue
+                for part in (0.1, 0.5, 0.9):
+                    time = before.time + part / 4
+                    self.assertAlmostEqual(read_marks(dial, mark_angle(dial, time)), time, places=9)
+        first, last = self.dial.marks[0].time, self.dial.marks[-1].time
+        self.assertEqual((first, last), (9.5, 19.75))
+        self.assertIsNone(mark_angle(self.dial, first - 0.01))
+        self.assertIsNone(mark_angle(self.dial, last + 0.01))
+        self.assertIsNone(mark_angle(self.dial, 3))
+
+    def test_a_dial_hung_on_its_own_wall_reads_as_look_says(self):
+        for hour in range(10, 17):
+            when = datetime(2026, 12, 6, hour, 20, tzinfo=self.lisbon)
+            angle = hung_angle(self.dial, when, 225)
+            self.assertAlmostEqual(angle, look(self.dial, when).angle, places=9)
+        self.assertIsNone(hung_angle(self.dial, datetime(2026, 6, 21, 9, 0, tzinfo=self.lisbon), 225))
+
+    def test_a_dial_laid_out_two_degrees_out_reads_slow_all_through_a_december_day(self):
+        seen = 0
+        for minutes in range(10 * 60, 16 * 60 + 31, 30):
+            when = datetime(2026, 12, 6, tzinfo=self.lisbon) + timedelta(minutes=minutes)
+            shown, due = (hung_reading(self.dial, when, wall) for wall in (227, 225))
+            self.assertTrue(6 < due - shown < 8, (when, due - shown))
+            report = reading_report(self.dial, when, round(shown))
+            facing, move = self.said(report)
+            # The reading is to the nearest minute, and a minute moves the answer this far.
+            self.assertAlmostEqual(facing, 227, delta=move / 2 + 0.06, msg=when)
+            self.assertLess(move, 0.35)
+            self.assertRegex(report[2], r"It showed \d\d:\d\d, [678] min slow\.$")
+            self.assertIn(f"To lay out the next dial, give --wall {facing:g}.", report[-1])
+            seen += 1
+        self.assertEqual(seen, 14)
+
+    def test_report_says_what_it_made_of_the_reading(self):
+        when = datetime(2026, 12, 6, 15, 30, tzinfo=self.lisbon)
+        self.assertEqual(
+            reading_report(self.dial, when, 15 * 60 + 32),
+            [
+                "Sunday 6 December 2026, 15:30 on your watch (UTC+0).",
+                "The sun was 15° up in the south-west (bearing 223.2°).",
+                "On a wall facing 225° the dial would have shown 15:39 on its inner ring. "
+                "It showed 15:32, 7 min slow.",
+                "That puts the wall facing 227° (south-west). A minute either way in the "
+                "reading moves that by 0.3°.",
+                "To lay out the next dial, give --wall 227. This takes the dial to hang plumb "
+                "with its gnomon square to it, so check both, and read it again at another "
+                "time of day first: the answers should agree to within a degree.",
+            ],
+        )
+
+    def test_summer_readings_are_taken_from_the_summer_ring(self):
+        when = datetime(2026, 6, 21, 17, 0, tzinfo=self.lisbon)
+        shown = round(hung_reading(self.dial, when, 223)) + 60
+        report = reading_report(self.dial, when, shown)
+        self.assertEqual(report[0], "Sunday 21 June 2026, 17:00 on your watch (UTC+1).")
+        self.assertEqual(
+            report[2],
+            "On a wall facing 225° the dial would have shown 16:58 on its bold outer ring. "
+            "It showed 17:01, 3 min fast.",
+        )
+        facing, move = self.said(report)
+        self.assertAlmostEqual(facing, 223, delta=move / 2 + 0.06)
+        # Read off the winter ring by mistake, the same shadow is an hour out.
+        mistaken = " ".join(reading_report(self.dial, when, shown - 60))
+        self.assertIn("It showed 16:01, 57 min slow.", mistaken)
+        self.assertIn(
+            "That is a long way from 225°. Check that 16:01 is what the shadow's edge read "
+            "on the bold outer ring, before the minutes of the sheet's table were added.",
+            mistaken,
+        )
+        # A dial without a summer ring is read in standard time, and has no ring to name.
+        plain = make_dial(38.72, -9.14, 0, wall=225)
+        standard = when.astimezone(timezone.utc)
+        report = reading_report(plain, standard, shown - 60)
+        self.assertEqual(report[0], "Sunday 21 June 2026, 16:00 on your watch (UTC+0).")
+        self.assertIn("would have shown 15:58. It showed 16:01, 3 min fast.", report[2])
+        self.assertEqual(self.said(report)[0], facing)
+
+    def test_recovers_the_wall_a_dial_hangs_on(self):
+        utc = timezone.utc
+        places = [(38.72, -9.14, 225), (38.72, -9.14, 141.5), (52.0, 5.0, 180), (-33.87, 151.21, 20)]
+        seen = 0
+        for latitude, longitude, laid_out in places:
+            dial = make_dial(latitude, longitude, 0, wall=laid_out)
+            for off in (-6, -2, -0.4, 1, 3, 8):
+                for month, day in [(12, 6), (3, 20), (6, 21), (9, 30)]:
+                    for hour in range(24):
+                        when = datetime(2026, month, day, hour, 10, tzinfo=utc)
+                        angle = hung_angle(dial, when, laid_out + off)
+                        if angle is None or read_marks(dial, angle) is None:
+                            continue
+                        sun = sun_direction(when, latitude, longitude)
+                        # Every wall it names is one the shadow would lie just so on.
+                        for wall in walls_showing(dial, sun, angle):
+                            self.assertAlmostEqual(
+                                turn(hung_angle(dial, when, wall) - angle), 0, places=6
+                            )
+                        if min(sun[2], replace(dial, wall=laid_out + off).on_plate(sun)[2]) < 0.1:
+                            continue  # too low, or raking along the wall, to read
+                        # From exactly where the shadow lies, exactly the wall.
+                        nearest = walls_showing(dial, sun, angle)[0]
+                        self.assertAlmostEqual(turn(nearest - laid_out - off), 0, places=6)
+                        # From a reading to the minute, as near as the report says a minute allows.
+                        shown = round(read_marks(dial, angle) * 60)
+                        facing, move = self.said(reading_report(dial, when, shown))
+                        self.assertAlmostEqual(
+                            turn(facing - laid_out - off), 0, delta=move / 2 + 0.11, msg=(dial.wall, off, when)
+                        )
+                        seen += 1
+        self.assertGreater(seen, 400)
+
+    def test_only_walls_the_shadow_would_really_lie_so_on_are_named(self):
+        # Any mark under any sun, not only those a nearby wall would give: the shadow lies
+        # along a line on up to two walls, but on some it points the other way along it,
+        # and some have the sun behind them.
+        utc = timezone.utc
+        counts = {0: 0, 1: 0, 2: 0}
+        for dial in (self.dial, make_dial(-60, 0, 0, wall=135), make_dial(20, 0, 0, wall=0)):
+            for mark in dial.marks[::3]:
+                for month in (12, 3, 6):
+                    for hour in range(24):
+                        when = datetime(2026, month, 21, hour, 56, tzinfo=utc)
+                        sun = sun_direction(when, dial.latitude, dial.longitude)
+                        if sun[2] <= 0:
+                            continue
+                        walls = walls_showing(dial, sun, mark.angle)
+                        counts[len(walls)] += 1
+                        for wall in walls:
+                            lies = hung_angle(dial, when, wall)
+                            self.assertIsNotNone(lies, (dial.wall, mark, when, wall))
+                            self.assertAlmostEqual(turn(lies - mark.angle), 0, places=6)
+                        nearest = [abs(turn(wall - dial.wall)) for wall in walls]
+                        self.assertEqual(nearest, sorted(nearest))
+        self.assertTrue(all(count > 10 for count in counts.values()), counts)
+        # One of the two walls ruled out for pointing the other way.
+        dial = make_dial(-60, 0, 0, wall=135)
+        sun = sun_direction(datetime(2026, 12, 21, 10, 56, tzinfo=utc), -60, 0)
+        (wall,) = walls_showing(dial, sun, mark_angle(dial, 6))
+        self.assertAlmostEqual(wall, 21.08, delta=0.01)
+
+    def test_a_reading_within_a_minute_of_right_is_no_reason_for_a_new_dial(self):
+        when = datetime(2026, 12, 6, 15, 30, tzinfo=self.lisbon)
+        for shown, how in [(939, "as it should"), (940, "1 min fast"), (938, "1 min slow")]:
+            report = reading_report(self.dial, when, shown)
+            self.assertTrue(report[2].endswith(f", {how}."), report[2])
+            self.assertEqual(
+                report[-1],
+                "That is as near to the 225° the dial was laid out for as a reading to the "
+                "minute can tell, so the dial is right for its wall.",
+            )
+            self.assertNotIn("give --wall", " ".join(report))
+        self.assertIn("give --wall 224.4.", reading_report(self.dial, when, 941)[-1])
+
+    def test_a_reading_that_says_little_about_the_wall_is_not_laid_out_by(self):
+        # A midsummer sun 60 degrees up in the tropics: the shadow hardly moves as the wall turns.
+        dial = make_dial(20, 0, 0, wall=0)
+        when = datetime(2026, 6, 21, 14, 11, tzinfo=timezone.utc)
+        report = reading_report(dial, when, round(hung_reading(dial, when, 2)))
+        self.assertEqual(
+            report[-1],
+            "That puts the wall facing 357.4° (north). A minute either way in the reading "
+            "moves that by 5.3°, too much to lay a dial out by: read the dial again at "
+            "another time of day.",
+        )
+        self.assertEqual(len(report), 4)
+        # An hour later a reading rounded to the minute fits no wall at all.
+        when = datetime(2026, 6, 21, 15, 25, tzinfo=timezone.utc)
+        with self.assertRaisesRegex(
+            ValueError, "on no wall would this dial have shown 15:25 at 15:25 on 21 June 2026"
+        ):
+            reading_report(dial, when, round(hung_reading(dial, when, 352)))
+
+    def test_a_wall_that_takes_no_dial_is_reported(self):
+        dial = make_dial(52, 0, 0, wall=60)
+        when = datetime(2026, 12, 21, 9, 15, tzinfo=timezone.utc)
+        report = reading_report(dial, when, round(hung_reading(dial, when, 66)))
+        self.assertIn("That puts the wall facing 66.1° (north-east).", report[3])
+        self.assertEqual(
+            report[-1],
+            "No dial can be laid out for that: a dial on a wall facing 66.1 degrees at this "
+            "latitude would have its gnomon 14 degrees from the wall, too flat against it to "
+            "lay out well; the wall must face within 65 degrees of due north or south.",
+        )
+
+    def test_readings_the_dial_cannot_have_shown_are_refused(self):
+        when = datetime(2026, 12, 6, 15, 30, tzinfo=self.lisbon)
+        with self.assertRaisesRegex(
+            ValueError,
+            "the dial for a wall facing 225 degrees has no mark for 08:00 on its inner ring: "
+            "its marks there run from 09:30 to 19:45$",
+        ):
+            reading_report(self.dial, when, 8 * 60)
+        with self.assertRaisesRegex(ValueError, "the sun was down at 23:30 on 6 December 2026"):
+            reading_report(self.dial, when.replace(hour=23), 15 * 60)
+        # A wall that faces north has the sun early and late, and its summer ring reads an hour on.
+        north = make_dial(38.72, -9.14, 0, 1, wall=0)
+        with self.assertRaisesRegex(
+            ValueError,
+            "no mark for 12:00 on its bold outer ring: its marks there run "
+            "from 06:30 to 09:45 and from 17:30 to 20:45$",
+        ):
+            reading_report(north, datetime(2026, 6, 21, 7, 30, tzinfo=self.lisbon), 12 * 60)
+        # When the sun is behind the wall the dial was laid out for, there is nothing to compare with.
+        early = datetime(2026, 12, 6, 9, 0, tzinfo=self.lisbon)
+        self.assertIsNone(look(self.dial, early).tip)
+        report = reading_report(self.dial, early, round(hung_reading(self.dial, early, 215)))
+        self.assertEqual(report[2], "The dial showed 09:44 on its inner ring.")
+        self.assertAlmostEqual(self.said(report)[0], 215, delta=0.2)
+
+
 class CommandLineTest(unittest.TestCase):
     def setUp(self):
         # main() fits what it prints to the window, which must not be whichever one the tests run in.
@@ -617,6 +1443,87 @@ class CommandLineTest(unittest.TestCase):
         for bad in ("9.14N", "-9.14W", "west", ""):
             with self.assertRaises(Exception):
                 longitude(bad)
+
+    def test_wall_bearing_accepts_degrees_and_compass_points(self):
+        for text, expected in [
+            ("225", 225),
+            ("221.3°", 221.3),
+            ("0", 0),
+            ("360", 0),
+            ("SW", 225),
+            ("sw", 225),
+            ("south-west", 225),
+            ("South West", 225),
+            ("southwest", 225),
+            ("N", 0),
+            ("ssw", 202.5),
+            ("west-north-west", 292.5),
+        ]:
+            self.assertEqual(bearing(text), expected, text)
+        for bad in ("-45", "361", "sideways", "SWS", "south-south", "", "225 SW"):
+            with self.assertRaises(Exception, msg=bad):
+                bearing(bad)
+
+    def test_wall_bearing_from_the_shadow_of_a_box(self):
+        # Facing a wall that faces south-west, the south is on your right. A sun 20 degrees
+        # round to the south of square-on throws the shadow of a box standing 100 out from
+        # the wall 36.4 to the left of it (tan 20 = 0.364), however high the sun is.
+        self.assertAlmostEqual(wall_bearing(205, 100, 36.4, "left"), 225, delta=0.01)
+        self.assertAlmostEqual(wall_bearing(245, 100, 36.4, "right"), 225, delta=0.01)
+        self.assertAlmostEqual(wall_bearing(225, 100, 0, "left"), 225)
+        self.assertAlmostEqual(wall_bearing(10, 100, 100, "left"), 55)
+        self.assertAlmostEqual(wall_bearing(10, 100, 100, "right"), 325)
+
+    def test_measuring_a_wall_recovers_the_wall_a_shadow_was_cast_on(self):
+        utc = timezone.utc
+        walls = [(38.72, -9.14, 225), (38.72, -9.14, 141.5), (-33.87, 151.21, 20)]
+        for latitude, longitude, wall in walls:
+            dial = make_dial(latitude, longitude, 0, wall=wall)
+            found = 0
+            for hour in range(24):
+                for month, day, minute in [(12, 6, 10), (6, 21, 40)]:
+                    when = datetime(2026, month, day, hour, minute, tzinfo=utc)
+                    # The outer edge of a box standing 120 out from the wall, and where on
+                    # the wall the sun puts its shadow: this far to the right of the box.
+                    right, _, out = dial.on_plate(sun_direction(when, latitude, longitude))
+                    if look(dial, when).tip is None:
+                        continue
+                    across = -120 * right / out
+                    side = "right" if across > 0 else "left"
+                    typed = ("120", f"{abs(across):.1f}", side)
+                    report = measure_report(latitude, longitude, when, *typed)
+                    said = float(report[2].split("facing ")[1].split("°")[0])
+                    # The shadow is measured to a tenth of a unit, so the bearing comes out
+                    # within a tenth of a degree, less when the sun rakes along the wall.
+                    self.assertAlmostEqual(turn(said - wall), 0, delta=0.11, msg=(wall, when))
+                    self.assertIn(f"give --wall {said:g}.", report[3])
+                    found += 1
+            self.assertGreater(found, 12)
+
+    def test_measuring_a_wall_says_what_it_made_of_the_measurements(self):
+        try:
+            lisbon = ZoneInfo("Europe/Lisbon")
+        except Exception:
+            self.skipTest("no time zone database on this machine")
+        when = datetime(2026, 12, 6, 14, 30, tzinfo=lisbon)
+        self.assertEqual(
+            measure_report(38.72, -9.14, when, "120", "85", "Left"),
+            [
+                "Sunday 6 December 2026, 14:30 on your watch (UTC+0).",
+                "The sun was 22° up in the south-west (bearing 210.6°).",
+                "A shadow reaching 85 to the left of a box that stands 120 out puts the wall "
+                "facing 245.9° (south-west).",
+                "To lay out its dial, give --wall 245.9. It is worth measuring again at another "
+                "time of day first: the two answers should agree to within a degree.",
+            ],
+        )
+        for typed in ("0", "85", "left"), ("120", "-1", "left"), ("120", "85", "up"), ("a", "b", "left"):
+            with self.assertRaisesRegex(ValueError, "such as 120 85 left"):
+                measure_report(38.72, -9.14, when, *typed)
+        with self.assertRaisesRegex(ValueError, "the sun was down at 23:30 on 6 December 2026"):
+            measure_report(38.72, -9.14, when.replace(hour=23), "120", "85", "left")
+        with self.assertRaises(ValueError):
+            measure_report(138.72, -9.14, when, "120", "85", "left")
 
     def test_zone_offsets(self):
         try:
@@ -670,6 +1577,9 @@ class CommandLineTest(unittest.TestCase):
             make_dial(38.72, -9.14, utc_offset=0, summer_hours=1),
             make_dial(-33.87, 151.21, utc_offset=10),
             make_dial(69.65, 18.96, utc_offset=1, summer_hours=1),  # 24 hour lines
+            make_dial(38.72, -9.14, utc_offset=0, summer_hours=1, wall=225),
+            make_dial(-33.87, 151.21, utc_offset=10, wall=337.5),  # gnomon line anticlockwise
+            make_dial(69.65, 18.96, utc_offset=1, summer_hours=1, wall=180),
         ]
         long_name = "Lisbon, on the windowsill of the room that faces the river and the bridge"
         for dial in dials:
@@ -692,6 +1602,121 @@ class CommandLineTest(unittest.TestCase):
             self.assertIn(f"Wrote {path}", out.getvalue())
             self.assertIn("12h    -5.7", out.getvalue())
             ET.parse(path)
+
+    def test_wall_report_says_how_the_dial_hangs(self):
+        dial = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1, wall=225)
+        out = report(dial, "Lisbon", Path("dial.svg"), 80, 24)
+        text = "\n".join(out)
+        for note in (
+            "Lisbon — 38.72° N, 9.14° W, wall facing 225° (south-west)",
+            "Each degree that bearing is out costs a few minutes; --measure-wall finds it.",
+            "The gnomon rises 33.5° from the wall on the line 138.6° clockwise from the top.",
+        ):
+            self.assertIn(note, out)
+        self.assertIn("clockwise from the top:", text)
+        self.assertIn("To check the dial, add --aim.", text)
+        self.assertNotIn("north", text)
+        self.assertNotIn("To aim the dial", text)
+        # Enough of the window is left for the picture to be read.
+        self.assertGreaterEqual(sum(any(c >= "\u2800" for c in line) for line in out), 15)
+        west_of_north = report(make_dial(-33.87, 151.21, 10, wall=337.5), None, Path("dial.svg"), 100, 40)
+        self.assertIn("on the line 150.3° anticlockwise from the top.", "\n".join(west_of_north))
+        due_south = report(make_dial(40, -75, wall=180), None, Path("dial.svg"), 100, 40)
+        self.assertIn("on the line 180.0° clockwise from the top.", "\n".join(due_south))
+
+    def test_wall_run_prints_the_dial_and_writes_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "dial.svg"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(["38.72N", "9.14W", "--utc-offset", "0", "--wall", "SW", "-o", str(path)])
+            self.assertIn("38.72° N, 9.14° W, wall facing 225° (south-west)", out.getvalue())
+            self.assertIn("12h  -168.8", out.getvalue())
+            texts = [t.text for t in ET.parse(path).getroot().iter("{http://www.w3.org/2000/svg}text")]
+            self.assertIn("Wall facing 225° (south-west)", texts)
+            self.assertIn("up", texts)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(["38.72N", "9.14W", "--utc-offset", "0", "--wall", "225", "-o", str(path)]
+                     + ["--at", "21 December 2026 14:00"])
+            self.assertIn("The shadow's edge reads 14:02, 2 min ahead of your watch.", out.getvalue())
+            self.assertIn(f"Wrote {Path(folder) / 'dial-shadow.svg'}", out.getvalue())
+
+    def test_measure_wall_prints_the_bearing_and_writes_no_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "dial.svg"
+            out = io.StringIO()
+            arguments = ["38.72N", "9.14W", "--utc-offset", "0", "-o", str(path)]
+            with contextlib.redirect_stdout(out):
+                main(arguments + ["--measure-wall", "120", "85", "left", "--at", "6 December 2026 14:30"])
+            lines = out.getvalue().splitlines()
+            self.assertEqual(lines[0], "Sunday 6 December 2026, 14:30 on your watch (UTC+0).")
+            self.assertIn("facing 245.9° (south-west).", out.getvalue())
+            self.assertLessEqual(max(map(len, lines)), 80)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            # It needs no dial, so it works where a flat dial does not.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(["1.3N", "103.8E", "--utc-offset", "8", "--measure-wall", "120", "85", "right"]
+                     + ["--at", "6 December 2026 14:30"])
+            self.assertIn("To lay out its dial, give --wall", out.getvalue())
+
+    def test_dial_time_is_hours_and_minutes_as_the_numbers_show_them(self):
+        for text, minutes in [("15:32", 932), ("9:05", 545), ("17", 1020), (" 0:00 ", 0), ("15.32", 932)]:
+            self.assertEqual(dial_time(text), minutes, text)
+        for bad in ("24:00", "15:60", "15:3", "3pm", "-1", "", "15:32:10"):
+            with self.assertRaises(Exception, msg=bad):
+                dial_time(bad)
+
+    def test_showed_prints_the_bearing_and_writes_no_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "dial.svg"
+            out = io.StringIO()
+            arguments = ["38.72N", "9.14W", "--utc-offset", "0", "-o", str(path), "--wall", "225"]
+            with contextlib.redirect_stdout(out):
+                main(arguments + ["--showed", "15:32", "--at", "6 December 2026 15:30"])
+            lines = out.getvalue().splitlines()
+            self.assertEqual(lines[0], "Sunday 6 December 2026, 15:30 on your watch (UTC+0).")
+            text = " ".join(lines)
+            self.assertIn("would have shown 15:39. It showed 15:32, 7 min slow.", text)
+            self.assertIn("That puts the wall facing 227° (south-west).", text)
+            self.assertIn("To lay out the next dial, give --wall 227.", text)
+            self.assertLessEqual(max(map(len, lines)), 80)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_bad_showed_input_exits_with_a_message(self):
+        showed, at = ["--showed", "15:32"], ["--at", "6 December 15:30"]
+        for arguments, message in [
+            (["--utc-offset", "0"] + showed + at, "--showed needs --wall"),
+            (["--utc-offset", "0", "--wall", "225"] + showed, "--showed needs --at"),
+            (["--tz", "Europe/Lisbon", "--wall", "225", "--aim"] + showed, "--showed needs --at"),
+            (["--wall", "225"] + showed + at, "--at needs --tz or --utc-offset"),
+            (["--utc-offset", "0", "--measure-wall", "120", "85", "left"] + showed + at, "--showed needs --wall"),
+            (["--utc-offset", "0", "--wall", "225", "--showed", "half past three"] + at, "such as 15:23"),
+            (["--utc-offset", "0", "--wall", "225", "--showed", "8:00"] + at, "has no mark for 08:00"),
+            (["--utc-offset", "0", "--wall", "225", "--at", "6 December 23:30"] + showed, "the sun was down"),
+        ]:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                main(["38.72", "-9.14"] + arguments)
+            self.assertIn(message, err.getvalue())
+
+    def test_bad_wall_input_exits_with_a_message(self):
+        measure, at = ["--measure-wall", "120", "85", "left"], ["--at", "6 December 14:30"]
+        for arguments, message in [
+            (["--wall", "W"], "within 70 degrees of due north or south"),
+            (["--wall", "sideways"], "expected a bearing in degrees"),
+            (["--wall", "SW"] + measure, "not allowed"),
+            (["--utc-offset", "0"] + measure, "--measure-wall needs --at"),
+            (["--tz", "Europe/Lisbon", "--aim"] + measure, "--measure-wall needs --at"),
+            (measure + at, "--at needs --tz or --utc-offset"),
+            (["--utc-offset", "0", "--measure-wall", "120", "85", "up"] + at, "such as 120 85 left"),
+            (["--utc-offset", "0", "--at", "6 December 23:30"] + measure, "the sun was down"),
+        ]:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                main(["38.72", "-9.14"] + arguments)
+            self.assertIn(message, err.getvalue())
 
     def test_bad_input_exits_with_a_message(self):
         for arguments, message in [
