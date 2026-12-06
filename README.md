@@ -5,7 +5,8 @@ or to hang on a wall. It shows the dial in the terminal and writes a PDF to
 print on A4: one page with the dial face and the adjustments needed to turn a
 reading into clock time, and one with a gnomon to cut out, fold and stand on
 it. It can also show where the shadow will fall at a moment you name, to check
-the dial before you make it.
+the dial before you make it, and let you move that moment with the keys, to
+watch the shadow go through the day and the year.
 
 It needs only Python 3.9 or newer; nothing to install.
 
@@ -62,6 +63,37 @@ behind it. What it cannot check is your handiwork: the dial must be level,
 aimed, and the gnomon upright.
 
 When the sun is down, or behind the wall of a wall dial, it says so.
+
+### Watching the shadow move
+
+To watch the shadow go round the dial through a day, or change through the
+year, give `--play` where you would give `--at`:
+
+```
+python3 -m gnomon 38.72N 9.14W --tz Europe/Lisbon --name Lisbon --play 21 June 17:00
+```
+
+The terminal shows the dial and what it reads, as `--at` does, and the keys
+move the moment it is shown at. With no date and time, it starts from now.
+
+| Key           | What it does                                                   |
+|---------------|----------------------------------------------------------------|
+| `←` `→`       | ten minutes earlier or later, stopping at the round times      |
+| `↑` `↓`       | a day later or earlier, at the same time on your watch         |
+| `PgUp` `PgDn` | a month later or earlier                                       |
+| space         | runs the day, or stops whatever is running                     |
+| `y`           | runs the year, or stops it                                     |
+| `n`           | goes back to now                                               |
+| `q`           | stops; so do Esc and Ctrl-C                                    |
+
+The day runs from its first shadow to its last and then begins again, ten
+minutes at a time. The year runs a day at a time, at the same time on your
+watch. The other keys work while either runs: run the day and press `PgUp` to
+see it month by month, or run the year and press `→` for a later hour.
+
+It writes no file. When you stop, the moment you stopped at is left in the
+terminal, with the `--at` to give for a PDF of it. `--play` needs a terminal
+on Linux or macOS; it does not work in the Windows console.
 
 ## Making it
 

@@ -3,9 +3,12 @@ import io
 import math
 import os
 import re
+import select
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from dataclasses import replace
@@ -13,6 +16,13 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl
+    import pty
+    import termios
+except ImportError:  # Windows
+    pty = None
 
 from bundle import bundle
 from gnomon.__main__ import (
@@ -38,6 +48,7 @@ from gnomon.dial import (
     sun_coordinates,
 )
 from gnomon.pdf import text_width, to_pdf
+from gnomon.play import KEYS, Player, key_lines, keys, run, step_date
 from gnomon.poster import (
     OVERLAP,
     STEP,
@@ -1951,6 +1962,237 @@ class ShadowTest(unittest.TestCase):
                 self.assertIn("Wrote dial-shadow.svg", "\n".join(out))
 
 
+class Screens:
+    """A stand-in for the terminal: keys from a list, with None where time passes
+    without one, and the screens shown kept to look at."""
+
+    def __init__(self, keys, size=(80, 24)):
+        self.keys, self.window, self.shown = list(keys), size, []
+
+    def size(self):
+        return self.window
+
+    def show(self, lines):
+        self.shown.append(lines)
+
+    def key(self, wait):
+        return self.keys.pop(0)
+
+
+class PlayTest(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.lisbon = ZoneInfo("Europe/Lisbon")
+        except Exception:
+            self.skipTest("no time zone database on this machine")
+        self.dial = make_dial(38.72, -9.14, utc_offset=0, summer_hours=1)
+
+    def lit(self, watch):
+        return look(self.dial, watch).tip is not None
+
+    def player(self, *when):
+        return Player(datetime(*when, tzinfo=self.lisbon), self.lit)
+
+    def press(self, player, *keys):
+        for key in keys:
+            self.assertTrue(player.press(key, datetime(2026, 12, 6, 14, 37, 20, tzinfo=self.lisbon)))
+        return f"{player.watch:%Y-%m-%d %H:%M}"
+
+    def test_arrows_stop_at_round_ten_minutes(self):
+        player = self.player(2026, 6, 21, 17, 3, 40)
+        self.assertEqual(self.press(player, "right"), "2026-06-21 17:10")
+        self.assertEqual(self.press(player, "right"), "2026-06-21 17:20")
+        self.assertEqual(self.press(player, "left", "left", "left"), "2026-06-21 16:50")
+        self.assertEqual(self.press(self.player(2026, 6, 21, 17, 3, 40), "left"), "2026-06-21 17:00")
+        self.assertEqual(self.press(self.player(2026, 6, 21, 23, 55), "right"), "2026-06-22 00:00")
+
+    def test_time_passes_as_on_a_watch_when_the_clocks_change(self):
+        # Lisbon's go from 01:00 to 02:00 on 29 March 2026, and from 02:00 back to 01:00 on 25 October.
+        player = self.player(2026, 3, 29, 0, 50)
+        self.assertEqual(self.press(player, "right"), "2026-03-29 02:00")
+        self.assertEqual(self.press(player, "left"), "2026-03-29 00:50")
+
+        player = self.player(2026, 10, 25, 0, 50)
+        shown, moments = [], [player.watch.astimezone(timezone.utc)]
+        for _ in range(14):
+            shown.append(self.press(player, "right")[-5:])
+            moments.append(player.watch.astimezone(timezone.utc))
+        hour = [f"01:{minute:02d}" for minute in range(0, 60, 10)]
+        self.assertEqual(shown, hour + hour + ["02:00", "02:10"])
+        self.assertEqual({b - a for a, b in zip(moments, moments[1:])}, {timedelta(minutes=10)})
+        self.assertEqual(self.press(player, *["left"] * 14), "2026-10-25 00:50")
+
+    def test_another_day_shows_the_same_time_on_the_watch(self):
+        player = self.player(2026, 3, 28, 17, 0)
+        self.assertEqual(self.press(player, "up"), "2026-03-29 17:00")
+        self.assertEqual(self.press(player, "down", "down"), "2026-03-27 17:00")
+        # No watch showed 01:30 on 29 March. The day after, they did again.
+        player = self.player(2026, 3, 28, 1, 30)
+        self.assertEqual(self.press(player, "up"), "2026-03-29 02:30")
+        self.assertEqual(self.press(player, "up"), "2026-03-30 01:30")
+
+    def test_another_month_keeps_the_day_of_the_month_where_it_can(self):
+        player = self.player(2026, 1, 31, 12, 0)
+        self.assertEqual(self.press(player, "pgup"), "2026-02-28 12:00")
+        self.assertEqual(self.press(player, "pgup"), "2026-03-28 12:00")
+        self.assertEqual(self.press(player, "pgdn", "pgdn", "pgdn"), "2025-12-28 12:00")
+        self.assertEqual(self.press(self.player(2028, 1, 31, 12, 0), "pgup"), "2028-02-29 12:00")
+        self.assertEqual(step_date(date(2026, 12, 15), months=1), date(2027, 1, 15))
+        self.assertEqual(step_date(date(2027, 1, 15), months=-1, days=-15), date(2026, 11, 30))
+
+    def test_day_runs_from_its_first_shadow_to_its_last_and_begins_again(self):
+        midnight = datetime(2026, 6, 21, tzinfo=self.lisbon)
+        tens = [midnight + timedelta(minutes=minutes) for minutes in range(0, 24 * 60, 10)]
+        lit = [watch for watch in tens if self.lit(watch)]
+        self.assertEqual((f"{lit[0]:%H:%M}", f"{lit[-1]:%H:%M}"), ("06:20", "20:50"))
+
+        player = self.player(2026, 6, 21, 12, 3)
+        self.press(player, " ")
+        seen = []
+        for _ in range(2 * len(lit)):
+            player.tick()
+            seen.append(player.watch)
+        self.assertEqual(f"{seen[0]:%H:%M}", "12:10")
+        first = seen.index(lit[0])
+        self.assertEqual(seen[first - 1], lit[-1])
+        self.assertEqual(seen[first : first + len(lit)], lit)
+        self.press(player, " ")
+        self.assertIsNone(player.running)
+
+    def test_day_with_no_shadow_runs_through_all_of_it(self):
+        oslo = ZoneInfo("Europe/Oslo")
+        tromso = make_dial(69.65, 18.96, utc_offset=1, summer_hours=1)
+        player = Player(datetime(2026, 12, 21, 23, 40, tzinfo=oslo), lambda watch: look(tromso, watch).tip is not None)
+        player.press(" ", None)
+        seen = []
+        for _ in range(3):
+            player.tick()
+            seen.append(f"{player.watch:%d %H:%M}")
+        self.assertEqual(seen, ["21 23:50", "21 00:00", "21 00:10"])
+
+    def test_year_runs_a_day_at_a_time_at_the_same_time_on_the_watch(self):
+        player = self.player(2026, 3, 1, 1, 30)
+        self.press(player, "y")
+        seen = []
+        for _ in range(365):
+            player.tick()
+            seen.append(f"{player.watch:%Y-%m-%d %H:%M}")
+        self.assertEqual(seen[:2], ["2026-03-02 01:30", "2026-03-03 01:30"])
+        self.assertEqual(seen[27:29], ["2026-03-29 02:30", "2026-03-30 01:30"])
+        self.assertEqual(seen[-1], "2027-03-01 01:30")
+
+    def test_space_stops_whatever_runs_and_y_the_year(self):
+        player = self.player(2026, 6, 21, 12, 0)
+        for key, running in [(" ", "day"), ("y", "year"), ("y", None), ("y", "year"), (" ", None)]:
+            self.press(player, key)
+            self.assertEqual(player.running, running)
+        for key in ("q", "\x1b"):
+            self.assertFalse(player.press(key, None))
+
+    def test_keys_are_named_from_the_codes_a_terminal_sends(self):
+        self.assertEqual(keys(b"\x1b[A\x1b[B\x1b[C\x1b[D"), ["up", "down", "right", "left"])
+        self.assertEqual(keys(b"\x1bOA\x1bOD"), ["up", "left"])  # as a terminal in another mode sends them
+        self.assertEqual(keys(b"\x1b[5~\x1b[6~"), ["pgup", "pgdn"])
+        self.assertEqual(keys(b"\x1b[1;2C"), ["right"])  # with Shift held
+        self.assertEqual(keys(b" Yq\x1b"), [" ", "y", "q", "\x1b"])
+        self.assertEqual(keys(b"\x1b[3~\x1b[Z\x1b[C"), ["right"])  # after two keys that mean nothing here
+
+    def test_screen_fits_the_window_and_the_picture_keeps_its_size(self):
+        for columns, lines in [(80, 24), (50, 40), (200, 60)]:
+            # From daylight, through a low sun, to after sunset: the notes get longer, then short.
+            player = self.player(2026, 6, 21, 19, 53)
+            terminal = Screens(["right"] * 12 + ["q"], (columns, lines))
+            run(self.dial, "Lisbon", player, terminal)
+            self.assertEqual(len(terminal.shown), 13)
+            self.assertIn("19:53 on your watch", " ".join(terminal.shown[0]))
+            self.assertIn("so the shadow is long and faint", " ".join(terminal.shown[6]))
+            self.assertIn("The sun is down then", " ".join(terminal.shown[-1]))
+            for screen in terminal.shown:
+                self.assertLessEqual(len(screen), lines, (columns, lines))
+                self.assertLessEqual(max(map(len, screen)), columns, (columns, lines))
+                self.assertTrue(screen[-1].endswith(KEYS[-1]))
+            pictures = {[line.startswith("Lisbon") for line in screen].index(True) for screen in terminal.shown}
+            self.assertEqual(len(pictures), 1, (columns, lines))
+            self.assertEqual(len({len(screen) for screen in terminal.shown}), 1, (columns, lines))
+
+    def test_keys_are_listed_whole_in_a_narrow_window(self):
+        for columns in (80, 50, 30):
+            listed = key_lines(columns)
+            self.assertLessEqual(max(map(len, listed)), columns)
+            self.assertEqual("  ".join(listed), "  ".join(KEYS))
+        self.assertEqual(len(key_lines(80)), 1)
+
+    def test_what_runs_moves_on_while_no_key_is_pressed(self):
+        player = self.player(2026, 6, 21, 12, 0)
+        terminal = Screens([None, " ", None, None, "up", None, " ", None, "q"])
+        run(self.dial, None, player, terminal)
+        self.assertEqual(f"{player.watch:%Y-%m-%d %H:%M}", "2026-06-22 12:30")
+        self.assertEqual(len(terminal.shown), 5)
+
+    def test_n_goes_back_to_now(self):
+        player = self.player(2026, 6, 21, 12, 0)
+        run(self.dial, None, player, Screens(["n", "q"]), lambda clock: datetime(2026, 12, 6, 14, 37, 20, tzinfo=clock))
+        self.assertEqual(player.watch, datetime(2026, 12, 6, 14, 37, tzinfo=self.lisbon))
+
+    def test_end_of_the_calendar_stops_what_runs(self):
+        last = datetime(9999, 12, 31, 12, 0, tzinfo=timezone.utc)
+        player = Player(last, self.lit)
+        terminal = Screens(["up", "pgup", "y", None, "q"])
+        run(self.dial, None, player, terminal)
+        self.assertEqual(player.watch, last)
+        self.assertIsNone(player.running)
+        self.assertEqual(len(terminal.shown), 1)
+
+
+@unittest.skipIf(pty is None, "no pseudo-terminals on this system")
+class PlayInTerminalTest(unittest.TestCase):
+    def test_keys_move_the_moment_and_the_terminal_is_left_as_it_was(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+
+        def settings():
+            # Less a flag a Mac raises by itself whenever a terminal goes back to taking whole lines.
+            modes = termios.tcgetattr(slave)
+            modes[3] &= ~termios.PENDIN
+            return modes
+
+        before = settings()
+        process = subprocess.Popen(
+            [sys.executable, "-m", "gnomon", "38.72N", "9.14W", "--utc-offset", "0"]
+            + ["--name", "Lisbon", "--play", "21 June 2026 16:03"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=Path(__file__).resolve().parent.parent,
+            env={name: value for name, value in os.environ.items() if name not in ("COLUMNS", "LINES")},
+        )
+        self.addCleanup(process.kill)
+        seen = b""
+
+        def wait_for(text):
+            nonlocal seen
+            limit = time.monotonic() + 30
+            while text.encode() not in seen:
+                ready = select.select([master], [], [], max(0, limit - time.monotonic()))[0]
+                self.assertTrue(ready, f"no {text!r} in {seen[-300:]!r}")
+                seen += os.read(master, 65536)
+
+        wait_for("16:03 on your watch")
+        os.write(master, b"\x1b[C")
+        wait_for("21 June 2026, 16:10 on your watch")
+        os.write(master, b"\x1b[A")
+        wait_for("22 June 2026, 16:10 on your watch")
+        os.write(master, b"q")
+        wait_for("For a PDF of this moment, give --at 22 June 2026 16:10 in place of --play.")
+        self.assertEqual(process.wait(30), 0)
+        # Its own screen while it played, and the window as it was once it stopped.
+        self.assertTrue(seen.startswith(b"\x1b[?1049h"), seen[:40])
+        self.assertIn(b"\x1b[?1049l", seen)
+        self.assertEqual(settings(), before)
+
+
 class WallReadingTest(unittest.TestCase):
     """Finding which way a wall faces from what a dial hanging on it showed."""
 
@@ -2591,6 +2833,39 @@ class CommandLineTest(unittest.TestCase):
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
                 main(arguments)
             self.assertIn(message, err.getvalue())
+
+    def test_play_starts_at_the_moment_given_or_now_and_writes_no_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "dial.pdf"
+            arguments = ["38.72N", "9.14W", "--utc-offset", "0", "--name", "Lisbon", "-o", str(path)]
+            terminal = mock.patch("gnomon.__main__.play_problem", return_value=None)
+            with terminal, mock.patch("gnomon.__main__.play") as played:
+                main(arguments + ["--play", "21", "June", "2026", "16:00"])
+                main(arguments + ["--play"])
+                main(arguments + ["--wall", "225", "--sheets", "6", "--play", "21 June 2026 16:00"])
+            (dial, name, start), (_, _, now), (enlarged, _, _) = (call.args for call in played.call_args_list)
+            self.assertEqual((name, start), ("Lisbon", datetime(2026, 6, 21, 16, 0, tzinfo=timezone.utc)))
+            self.assertEqual(dial, make_dial(38.72, -9.14, utc_offset=0, summer_hours=None))
+            self.assertLess(abs(now - datetime.now(timezone.utc)), timedelta(minutes=1))
+            # As with --at, the shadow is that of the gnomon the enlarged dial will have.
+            self.assertLess(enlarged.gnomon_part, 1)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_bad_play_input_exits_with_a_message(self):
+        for arguments, message in [
+            (["--play"], "--play needs --tz or --utc-offset"),
+            (["--utc-offset", "0", "--play", "21 June"], "expected a date and time"),
+            (["--utc-offset", "0", "--play", "--at", "21 June 17:00"], "not allowed"),
+            (["--tz", "Europe/Lisbon", "--play", "--aim"], "not allowed"),
+            (["--utc-offset", "0", "--play", "--measure-wall", "120", "85", "left"], "--measure-wall needs --at"),
+            # What the tests print to is no terminal.
+            (["--utc-offset", "0", "--play"], "--play needs a terminal"),
+        ]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                main(["38.72", "-9.14"] + arguments)
+            self.assertIn(message, err.getvalue())
+            self.assertEqual(out.getvalue(), "")
 
     def test_aim_prints_times_and_writes_no_file(self):
         with tempfile.TemporaryDirectory() as folder:

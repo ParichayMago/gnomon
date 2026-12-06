@@ -6,6 +6,9 @@ import math
 
 from .sheet import Circle, Line, Polygon, Text
 
+PICTURE_MAX_COLUMNS = 72
+PICTURE_MIN_ROWS = 12  # smaller than this the numerals collide; let a tiny window scroll
+
 # Bit for each dot of a braille cell, indexed [row][column].
 _DOT_BITS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
 

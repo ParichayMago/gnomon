@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from .aim import aim_report
 from .dial import Dial, make_dial
 from .pdf import to_pdf
+from .play import play, play_problem
 from .poster import MAX_SHEETS, MIN_SHEETS, Poster, describe_poster, plan, poster_pages, with_gnomon
 from .shadow import Moment, describe, look, picture, shadow_shapes
 from .sheet import (
@@ -30,12 +31,10 @@ from .sheet import (
     sheet_pages,
     to_svg,
 )
-from .terminal import preview
+from .terminal import PICTURE_MAX_COLUMNS, PICTURE_MIN_ROWS, preview
 from .wall import measure_report, reading_report
 
-PICTURE_MAX_COLUMNS = 72
 PICTURE_MIN_COLUMNS = 40  # narrower than this, the hour table goes below the picture
-PICTURE_MIN_ROWS = 12  # smaller than this the numerals collide; let a tiny window scroll
 GAP = 3
 
 COMPASS_POINTS = "N NNE NE ENE E ESE SE SSE S SSW SW WSW W WNW NW NNW".split()
@@ -305,6 +304,8 @@ def main(argv: list[str] | None = None) -> None:
         "hang on a wall: a preview in the terminal and a PDF to print on A4, the "
         "dial on one page and its gnomon to cut out on the next. "
         "With --at, the dial as it will look at some moment, to check it. "
+        "With --play, the same in the terminal, at a moment the keys move through "
+        "the day and the year. "
         "With --aim, help to point the finished dial the right way. "
         "With --measure-wall, which way a wall faces, worked out from a shadow on it; "
         "with --showed, the same from what a dial already hanging on it showed.",
@@ -359,6 +360,16 @@ def main(argv: list[str] | None = None) -> None:
         "needs --tz or --utc-offset",
     )
     mode.add_argument(
+        "--play",
+        nargs="*",
+        metavar=("DATE", "TIME"),
+        help="instead of the sheet, show the dial in the terminal with the gnomon's "
+        "shadow on it, and move the moment with the keys to watch the shadow go "
+        "through the day and the year: it starts at the time given as for --at, "
+        "e.g. --play 21 June 17:00, or now if none is given; it writes no file; "
+        "needs --tz or --utc-offset",
+    )
+    mode.add_argument(
         "--aim",
         action="store_true",
         help="instead of drawing the dial, list watch times for today and the mark "
@@ -399,12 +410,16 @@ def main(argv: list[str] | None = None) -> None:
         utc_offset, summer_hours = args.utc_offset, None
         if args.tz:
             utc_offset, summer_hours = zone_offsets(args.tz)
-        watch = None
-        if args.at:
+        watch = start = None
+        if args.at or args.play is not None:
             if utc_offset is None:
-                parser.error("--at needs --tz or --utc-offset, to know what your watch says")
+                option = "--at" if args.at else "--play"
+                parser.error(f"{option} needs --tz or --utc-offset, to know what your watch says")
             clock = ZoneInfo(args.tz) if args.tz else timezone(timedelta(hours=utc_offset))
-            watch = watch_time(" ".join(args.at), clock)
+            if args.at:
+                watch = watch_time(" ".join(args.at), clock)
+            else:
+                start = watch_time(" ".join(args.play), clock) if args.play else datetime.now(clock)
         found = None
         if args.showed is not None and args.wall is None:
             parser.error("--showed needs --wall, the bearing its dial was laid out for")
@@ -436,8 +451,14 @@ def main(argv: list[str] | None = None) -> None:
     if args.sheets:
         poster = plan(dial, args.sheets)
         dial = with_gnomon(dial, poster)
-        if not watch and not is_pdf(output):
+        if not watch and not start and not is_pdf(output):
             parser.error("a dial on several sheets is written as a PDF: give -o a name ending .pdf")
+    if start:
+        problem = play_problem()
+        if problem:
+            parser.error(problem)
+        play(dial, args.name, start)
+        return
     if watch:
         moment = look(dial, watch)
         # Never over the sheet itself: a printed shadow would spoil the dial.
